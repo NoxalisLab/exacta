@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end checks of a running qengine service (standard library only).
+"""End-to-end checks of a running Exacta service (standard library only).
 
   python3 tests/api_test.py [http://127.0.0.1:8000] [--key KEY]
 
@@ -78,6 +78,9 @@ models = json.load(req("/v1/models"))["data"]
 MODEL = models[0]["id"]
 CTX = models[0].get("max_model_len", 0)
 check("models", bool(MODEL), f"{MODEL}, context {CTX}")
+for alias in ("qengine", "exacta"):
+    reply = chat("Bonjour", model=alias, max_tokens=1)
+    check(f"model alias {alias}", reply["model"] == MODEL, reply["model"])
 
 q = "Explique en cinq phrases ce qu'est une attaque par injection SQL et comment s'en protéger."
 r = chat(q)

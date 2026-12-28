@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""An answer cut by the end of the service must never pass for a finished one (server/qengine_server.py).
+"""An answer cut by the end of the service must never pass for a finished one (server/exacta_server.py).
 
-  python3 tests/server_stop_test.py [path of qengine_server.py]
+  python3 tests/server_stop_test.py [path of exacta_server.py]
 
 Real server process, false engine and false tokenizer: standard library only, no model, no GPU. Linux.
-The false engine speaks the protocol of `qengine serve` and gives one token every 20 ms.
+The false engine speaks the protocol of `exacta serve` and gives one token every 20 ms.
 """
 import http.client
 import json
@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-SERVER = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else str(Path(__file__).parents[1] / "server/qengine_server.py")
+SERVER = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else str(Path(__file__).parents[1] / "server/exacta_server.py")
 
 ENGINE = r'''#!/usr/bin/env python3
 import os, signal, sys, threading, time
@@ -60,6 +60,10 @@ class AutoTokenizer:
 failures = 0
 
 
+MODEL = {}  # other files of the model directory
+ENV = {}  # other settings of the server
+
+
 def check(name, ok, detail=""):
     global failures
     print(("ok   " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""), flush=True)
@@ -78,12 +82,14 @@ class Service:
             (d / "loading").touch()  # the engine never becomes ready
         for n, t in TRANSFORMERS.items():
             (d / "lib/transformers" / n).write_text(t)
+        for n, t in MODEL.items():
+            (d / "model" / n).write_text(t)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         env = {k: v for k, v in os.environ.items() if not k.startswith("QE_")}
         env.update(PYTHONPATH=str(d / "lib"), QE_MODEL_DIR=str(d / "model"), QE_ENGINE=str(d / "engine"),
-                   QE_PORT=str(self.port), QE_SLOTS=str(slots), PYTHONDONTWRITEBYTECODE="1")
+                   QE_PORT=str(self.port), QE_SLOTS=str(slots), PYTHONDONTWRITEBYTECODE="1", **ENV)
         self.err = open(d / "log", "w+")
         self.p = subprocess.Popen([sys.executable, SERVER], env=env, stderr=self.err, stdout=self.err)
         self.d = d
@@ -211,14 +217,19 @@ def loading():
         s.close()
 
 
-s = Service()
-try:
-    normal(s)
-finally:
-    s.close()
-ending("engine ends", lambda s: (s.d / "end").touch(), 1)
-ending("engine crashes", lambda s: (s.d / "crash").touch(), 1)
-ending("SIGTERM", lambda s: s.p.send_signal(signal.SIGTERM), 0)
-loading()
-print("FAILED: %d" % failures if failures else "ALL OK")
-sys.exit(bool(failures))
+def main():
+    s = Service()
+    try:
+        normal(s)
+    finally:
+        s.close()
+    ending("engine ends", lambda s: (s.d / "end").touch(), 1)
+    ending("engine crashes", lambda s: (s.d / "crash").touch(), 1)
+    ending("SIGTERM", lambda s: s.p.send_signal(signal.SIGTERM), 0)
+    loading()
+    print("FAILED: %d" % failures if failures else "ALL OK")
+    sys.exit(bool(failures))
+
+
+if __name__ == "__main__":
+    main()

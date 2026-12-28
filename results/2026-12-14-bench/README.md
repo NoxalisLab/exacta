@@ -239,7 +239,10 @@ Les donnees pour la video ne contiennent ni adresse IP, ni nom d'hote, ni nom d'
 - L'ordre alterne a ete respecte par blocs (qengine, vLLM optimise, vLLM BF16, qengine, vLLM optimise, ...) et non
   requete par requete : changer de moteur prend 2-3 min. Les blocs d'autres utilisateurs du GPU (fusion de noyaux, Codex)
   se sont intercales ; un seul moteur tournait a chaque mesure (verrou partage tenu toute la vie du moteur).
-- Les projets n'ont ete faits que contre vLLM optimise (la meilleure configuration vLLM), pas contre vLLM cache BF16.
+- Les projets n'ont ete faits que contre vLLM optimise (la configuration vLLM que nous avons le plus reglee), pas contre vLLM cache BF16.
+- Ajoute le 28/12/2026 : tous les essais vLLM avaient l'option `--disable-flashinfer-autotune`, que la page de vLLM pour ce
+  modele (https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) dit de retirer pour lire les prompts plus vite. Effet non mesure sur ces
+  charges-ci ; mesure le 28/12/2026 sur d'autres : de 0,5 % plus lent a 3,0 % plus rapide sans elle (`../../CHANGELOG.md`).
 - vLLM sans speculation (annexe) n'a pas ete remesure aujourd'hui (41,9-42,0 tok/s mesures le 13/12 avec l'ancien outil).
 - Fidelite au modele : non rejouee sur ce binaire (resultat du 13/12 dans `../2026-12-13-fidelity-fp32.json`, top-1
   qengine 96,11 %, vLLM cache BF16 95,76 %, cache FP8 95,52 %).

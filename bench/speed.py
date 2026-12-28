@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Speed of an OpenAI-compatible endpoint, measured the same way for every engine.
 
-  speed.py --url http://127.0.0.1:8010 --model qengine --conf ../package/qengine.conf --out q.json
+  speed.py --url http://127.0.0.1:8010 --model qengine --conf ../package/exacta.conf --out q.json
   speed.py --url http://127.0.0.1:8000 --model Qwen4-35B-A3B --engine-note "vLLM tuned: ..." --out v.json
 
 The script knows nothing about the engine behind the URL: run it unchanged against qengine and
@@ -17,7 +17,7 @@ Sections (all on by default; --only / --skip select):
              code), at each --temperatures and each --max-tokens (default 500 and 4000). A reply that
              ends early keeps its real token count; the share of replies that reached max_tokens is
              reported, because short replies weigh the start of generation more.
-  sweep      --concurrency clients at once (default 1,2,4,8: the last one exceeds qengine's four
+  sweep      --concurrency clients at once (default 1,2,4,8: the last one exceeds the four
              slots and shows queueing), every stream with a different prompt, mixed categories,
              500 tokens: total tokens / wall time, per-stream decode speed, TTFT.
   ttft       time to first token for prompts of about --ttft-tokens prompt tokens (default 1000,
@@ -34,7 +34,7 @@ Sections (all on by default; --only / --skip select):
 
 Seeds: request i uses seed i, so a run can be repeated; at temperature 0 the seed has no effect.
 Recorded with the results: date, every argument, --engine-note, and with --conf the QE_* settings
-of package/qengine.conf, the sha256 of the engine binary and of the draft-head file.
+of package/exacta.conf, the sha256 of the engine binary and of the draft-head file.
 The whole run is long (single: 90 prompts x 2 lengths x temperatures). --limit N keeps N prompts per
 category; a result with a limit says so.
 """
@@ -180,7 +180,7 @@ def legacy(c, log, streams=4, max_tokens=500, repeats=2):
 
 
 def engine_record(conf_path):
-    """QE_* settings and file hashes behind the endpoint, from package/qengine.conf (qengine only)."""
+    """QE_* settings and file hashes behind the endpoint, from package/exacta.conf (qengine only)."""
     conf = common.load_conf(conf_path)
     if not conf:
         return None
@@ -196,7 +196,7 @@ def engine_record(conf_path):
     info = common.sh("cat %s/BUILD_INFO" % qe_dir) if qe_dir else None
     return {"settings": env, "cpus": conf.get("CPUS"),
             "draft_head": {"file": draft.rsplit("/", 1)[-1], "sha256": common.sha256_file(draft)} if draft else "the checkpoint's own MTP head",
-            "binary_sha256": common.sha256_file(qe_dir + "/qengine") if qe_dir else None,
+            "binary_sha256": common.sha256_file(qe_dir + "/exacta") if qe_dir else None,
             "build_info": dict(l.split("=", 1) for l in info.splitlines() if "=" in l) if info else None,
             "checkout": common.git_commit()}
 
@@ -222,7 +222,7 @@ def parser():
     ap.add_argument("--model", required=True, help="model name the server expects")
     ap.add_argument("--key", help="bearer key, if the server requires one")
     ap.add_argument("--out", help="write the results as JSON to this file")
-    ap.add_argument("--conf", help="package/qengine.conf of the engine behind --url: records its settings and file hashes")
+    ap.add_argument("--conf", help="package/exacta.conf of the engine behind --url: records its settings and file hashes")
     ap.add_argument("--engine-note", default="", help="free text stored with the results: the exact configuration of the engine measured")
     ap.add_argument("--temperatures", default="0,0.6")
     ap.add_argument("--max-tokens", default="500,4000")

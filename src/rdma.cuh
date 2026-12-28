@@ -37,17 +37,23 @@
 #include <arpa/inet.h>
 
 constexpr int RX_SLOTS = 4;
-constexpr size_t RX_SLOT_FLOATS = 65536;  // 256 KB per slot (decode steps: T * 2 * H floats at most 64 K)
+constexpr size_t RX_SLOT_FLOATS = 655364;  // 2.5 MB per slot (whole-expert packets of up to 64 rows: 5 * 64 * H + 4 floats)
 constexpr size_t RX_STRIDE = RX_SLOT_FLOATS;
-// Flag word of an exchange: seq (40 bits) | tag 0xA (4) | format (4) | n / 4 (16). Monotonic in seq.
-#define RX_WORD(seq, fmt, n) (((uint64_t)(seq) << 24) | (0xAull << 20) | ((uint64_t)(fmt) << 16) | (uint64_t)((n) / 4))
-static_assert(RX_SLOT_FLOATS / 4 < 65536, "n / 4 must fit the flag word");
+// Flag word of an exchange: seq (40 bits) | tag 0xA (4) | format (2) | n / 4 (18). Monotonic in seq.
+#define RX_WORD(seq, fmt, n) (((uint64_t)(seq) << 24) | (0xAull << 20) | ((uint64_t)(fmt) << 18) | (uint64_t)((n) / 4))
+static_assert(RX_SLOT_FLOATS / 4 < (1 << 18) && RX_SLOT_FLOATS % 4 == 0, "n / 4 must fit the flag word");
 constexpr uint64_t RX_RELEASE = ~0ull;      // flag value written by the host to end a wait that cannot succeed
 // Packet formats. The receiver never guesses the format from the length: both are in the flag word.
 enum : int {
     RX_FMT_SUM = 0,   // n floats, summed
     RX_FMT_MOE8 = 1,  // whole-expert MoE packet: (n - 4) / 5 floats summed, the rest BF16 slots merged as bits
+    RX_FMT_MOEC = 2,  // compact whole-expert packet (QE_RX_COMPACT): T*H floats summed, then cap(T) BF16 rows + 4
+                      // floats copied as bits to buf + n (the peer's rows), never merged; n = rx_moec_n(T)
+    RX_FMT_ROWS = 3,  // wide decode: raw compact BF16 rows, no summed prefix or padding
 };
+// compact packet: a rank owns at most (9T+1)/2 of the 8T pairs (experts alternate in descending pair count)
+__host__ __device__ constexpr int rx_moec_cap(int T) { return (9 * T + 1) / 2; }
+__host__ __device__ constexpr int rx_moec_n(int T) { return T * H + rx_moec_cap(T) * (H / 2) + 4; }
 
 struct RxInfo { uint32_t qpn, psn, rkey_rb, rkey_fl; uint64_t rb, fl; uint8_t gid[16]; uint32_t ok, mtu; };
 
@@ -61,7 +67,7 @@ static uint64_t g_rx_seq = 0; static unsigned* g_rx_done = nullptr; static int g
 static ibv_context* g_rx_ctx = nullptr; static ibv_pd* g_rx_pd = nullptr; static ibv_cq* g_rx_cq = nullptr; static ibv_qp* g_rx_qp = nullptr;
 static ibv_mr *g_rx_mr_sb = nullptr, *g_rx_mr_rb = nullptr, *g_rx_mr_fl = nullptr;
 static RxInfo g_rx_peer{};
-struct RxItem { uint64_t seq; uint32_t n; int fmt; };
+struct RxItem { uint64_t seq; uint32_t n; int fmt; bool two; };  // two: on both functions of the card (rails.cuh)
 constexpr int RX_Q = 4096;
 static RxItem g_rx_q[RX_Q]; static std::atomic<uint64_t> g_rx_tail{0}; static std::atomic<bool> g_rx_stop{false};
 static std::thread g_rx_thread;
@@ -82,6 +88,8 @@ static std::atomic<int> g_rx_phase{0};
 static std::atomic<bool> g_rx_bad{false}; static char g_rx_why[320] = "";
 static int g_rx_timeout_ms = 5000;
 
+// What rx_watch_tick has seen since when. Reset with the exchange: a second set-up numbers from 1 again.
+static uint64_t g_rx_pend[RX_SLOTS]; static std::chrono::steady_clock::time_point g_rx_since[RX_SLOTS];
 // Ends every current and future wait of k_rx: the kernels return without summing.
 static void rx_release() { if (g_rx_fl) for (int s = 0; s < RX_SLOTS; s++) g_rx_fl[s] = RX_RELEASE; }
 // A failure of the exchange path seen by the host (any thread). While serving: message and exit (the
@@ -104,7 +112,13 @@ static void rx_fail(const char* fmt, ...) {
 // (st[0] != 0: mismatch, st[1..4] the peer's tag, length, format and seq, st[5..7] what this rank expected).
 // GRAPH (QE_GRAPH_RX=1, whole step in one graph): seq is the exchange's ordinal in the graph, added to the
 // base set on the stream by submit_rx; sb, rb, mb, fl are the arrays' starts and the kernel picks the slot.
-template<bool GRAPH=false>
+#ifdef QE_KT
+// -DQE_KT served exchange trace (QE_KT_OUT, serve.cuh): per exchange, start, mailbox publication, peer flag seen, end
+struct RxTime { unsigned long long s, p, f, e; };
+static __device__ RxTime rx_time[128];
+#endif
+// Phase 0 is the ordinary exchange, 1 publishes only, 2 consumes only.
+template<bool GRAPH=false, int Parts=0, int Phase=0>
 __global__ void __launch_bounds__(256) k_rx(float* __restrict__ buf, int n, int fmt, float* __restrict__ sb, volatile uint64_t* mb,
                                             const float* rb, volatile uint64_t* fl, uint64_t seq, unsigned* done, volatile uint32_t* st) {
     KT_SCOPE();
@@ -114,26 +128,43 @@ __global__ void __launch_bounds__(256) k_rx(float* __restrict__ buf, int n, int 
         sb+=slot*RX_STRIDE; rb+=slot*RX_STRIDE;
         mb+=slot; fl+=slot;
     }
+#ifdef QE_KT
+    RxTime& rt = rx_time[seq % 128];
+    if (Phase != 2 && !blockIdx.x && !threadIdx.x) rt.s = kt_now();
+#endif
     float4* b4 = reinterpret_cast<float4*>(buf); float4* s4 = reinterpret_cast<float4*>(sb);
     const int n4 = n / 4, stride = gridDim.x * blockDim.x;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) s4[i] = b4[i];
+    if constexpr (Phase != 2)
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) s4[i] = b4[i];
     __shared__ bool last; __shared__ int bad;
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (Phase != 2 && threadIdx.x == 0) {
         __threadfence_system();
         last = atomicAdd(done, 1u) == gridDim.x - 1;
-        if (last) { *done = 0; __threadfence_system(); *mb = seq; KT_RX(0); }
+        if (last) {
+            *done = 0; __threadfence_system();
+#ifdef QE_KT
+            rt.p = kt_now();
+#endif
+            *mb = seq; KT_RX(0);
+        }
+    }
+    if constexpr (Phase == 1) return;
+    if (threadIdx.x == 0) {
         const uint64_t want = RX_WORD(seq, fmt, n);
         uint64_t v = *fl;
         while ((v >> 24) < seq) v = *fl;
         if (blockIdx.x == 0) KT_RX(1);
+#ifdef QE_KT
+        if (Phase == 2 ? blockIdx.x == 0 : last) rt.f = kt_now();
+#endif
         __threadfence_system();
         int b = 0;
         if (v == RX_RELEASE) b = 1;  // the host gave up on this exchange
         else if (v != want) {
             b = 2;
             if (blockIdx.x == 0) {
-                st[1] = (unsigned)(v >> 20) & 15; st[2] = (unsigned)(v & 0xffff) * 4; st[3] = (unsigned)(v >> 16) & 15; st[4] = (unsigned)(v >> 24);
+                st[1] = (unsigned)(v >> 20) & 15; st[2] = (unsigned)(v & 0x3ffff) * 4; st[3] = (unsigned)(v >> 18) & 3; st[4] = (unsigned)(v >> 24);
                 st[5] = (unsigned)n; st[6] = (unsigned)fmt; st[7] = (unsigned)seq;
                 __threadfence_system(); st[0] = 1;
             }
@@ -143,11 +174,21 @@ __global__ void __launch_bounds__(256) k_rx(float* __restrict__ buf, int n, int 
     __syncthreads();
     if (bad) return;
     const volatile float4* r4 = reinterpret_cast<const volatile float4*>(rb);
-    const int nsum4 = fmt == RX_FMT_MOE8 ? (n - 4) / 20 : n4;
+    int nsum4 = fmt == RX_FMT_MOE8 ? (n - 4) / 20 : n4;
+    if (fmt == RX_FMT_MOEC) { nsum4 = 0; for (int t = 1; t <= 64; t++) if (rx_moec_n(t) == n) nsum4 = t * H / 4; }
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        if constexpr (Parts != 0) {
+            // Signed offset in packets. Rank 1 gathers HC into the preceding half.
+            reinterpret_cast<uint4*>(b4)[Parts*n4 + i] = reinterpret_cast<const uint4*>(rb)[i];
+            continue;
+        }
         float4 a = b4[i]; const float4 c = const_cast<const float4&>(r4[i]);
         // Whole-expert MoE packets: sum the shared projection; merge the disjoint BF16 slots (and the
         // 4 padding floats) as bits, never as floats.
+        if (i >= nsum4 && fmt == RX_FMT_MOEC) {  // the peer's compact rows, as bits, after this rank's packet
+            reinterpret_cast<uint4*>(b4)[n4 + (i - nsum4)] = reinterpret_cast<const uint4*>(rb)[i];
+            continue;
+        }
         if (i >= nsum4) {
             uint4 u=reinterpret_cast<uint4*>(b4)[i];
             uint4 v=reinterpret_cast<const uint4*>(rb)[i];
@@ -157,13 +198,25 @@ __global__ void __launch_bounds__(256) k_rx(float* __restrict__ buf, int n, int 
         a.x += c.x; a.y += c.y; a.z += c.z; a.w += c.w;  // own + peer, as k_add_f32 (a[i] += b[i])
         b4[i] = a;
     }
+#ifdef QE_KT
+    __syncthreads();
+    if (!threadIdx.x) atomicMax(&rt.e, kt_now());
+#endif
 }
 
+#include "pass_trace.cuh"
+#include "check_end.hpp"
+#include "rails.cuh"
+template<bool Trace, bool Rails>
+#line 205
 static void rx_proxy() {
     uint64_t head = 0; long posted = 0;
     const uint64_t fault_seq = getenv("QE_RDMA_FAULT_SEQ") ? strtoull(getenv("QE_RDMA_FAULT_SEQ"), nullptr, 10) : 0;
-    ibv_wc wc[32];
+    ibv_wc wc[32]; unsigned turns = 0, waits = 0;
     while (!g_rx_stop.load(std::memory_order_relaxed)) {
+        if constexpr (Rails) { rails_poll(); if ((++turns & 63) == 0 && !rails_done()) return; }
+        if constexpr (Trace) pass_trace::meter->poll();
+#line 210
         const int nc = ibv_poll_cq(g_rx_cq, 32, wc);  // completions only free the send queue
         for (int i = 0; i < nc; i++) if (wc[i].status != IBV_WC_SUCCESS) {
             rx_fail("RDMA completion error: %s (link down or peer rank gone)", ibv_wc_status_str(wc[i].status)); return;
@@ -172,10 +225,21 @@ static void rx_proxy() {
         if (head == g_rx_tail.load(std::memory_order_acquire)) continue;
         const RxItem it = g_rx_q[head % RX_Q];
         const int slot = (int)(it.seq % RX_SLOTS);
-        while (g_rx_mb[slot] != it.seq) { if (g_rx_stop.load(std::memory_order_relaxed)) return; }
+        while (g_rx_mb[slot] != it.seq) {
+            if (g_rx_stop.load(std::memory_order_relaxed)) return;
+            if constexpr (Rails) { rails_poll(); if ((++waits & 1023) == 0 && !rails_done()) return; }
+            if constexpr (Trace) pass_trace::meter->poll();
+        }
+        if constexpr (Trace) pass_trace::meter->mailbox(it);
+        if constexpr (Rails) if (it.two) {
+            if (!rails_send(slot, it.n, RX_WORD(it.seq, it.seq == fault_seq ? ((it.fmt + 1) & 3) : it.fmt, it.n), posted)) return;
+            if ((++head & 63) == 0) g_rx_consumed.store(head, std::memory_order_release);
+            continue;
+        }
+#line 219
         ibv_sge sd{(uint64_t)(g_rx_sb + slot * RX_STRIDE), it.n * 4u, g_rx_mr_sb->lkey};
         // QE_RDMA_FAULT_SEQ=<seq> (fault injection): that exchange is announced with another format
-        uint64_t val = RX_WORD(it.seq, it.seq == fault_seq ? it.fmt + 1 : it.fmt, it.n);
+        uint64_t val = RX_WORD(it.seq, it.seq == fault_seq ? ((it.fmt + 1) & 3) : it.fmt, it.n);
         ibv_sge sf{(uint64_t)&val, 8u, 0};
         ibv_send_wr wf{}, wd{}, *bad = nullptr;
         wd.wr_id = 1; wd.sg_list = &sd; wd.num_sge = 1; wd.opcode = IBV_WR_RDMA_WRITE; wd.next = &wf;
@@ -193,34 +257,53 @@ static void rx_proxy() {
 // Called every few milliseconds by the watchdog thread while serving, and by the self-test.
 static void rx_watch_tick() {
     if (!g_rx_phase.load()) return;
+    rails_verdict();
     if (g_rx_st[0] && !g_rx_bad.load())
         rx_fail("RDMA exchange %u: this rank expected %u floats in format %u, the peer sent %u floats in format %u as its exchange %u (tag %x): "
                 "the ranks are out of step", g_rx_st[7], g_rx_st[5], g_rx_st[6], g_rx_st[2], g_rx_st[3], g_rx_st[4], g_rx_st[1]);
     if (g_rx_bad.load()) { rx_release(); return; }
     if (g_rx_timeout_ms <= 0) return;
-    static uint64_t pend[RX_SLOTS]; static std::chrono::steady_clock::time_point since[RX_SLOTS];
+    auto &pend = g_rx_pend; auto &since = g_rx_since;
     const auto now = std::chrono::steady_clock::now();
     for (int s = 0; s < RX_SLOTS; s++) {
         const uint64_t m = g_rx_mb[s], f = g_rx_fl[s] >> 24;  // published by this rank's GPU / answered by the peer
         if (f >= m) { pend[s] = 0; continue; }
         if (pend[s] != m) { pend[s] = m; since[s] = now; continue; }
         const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(now - since[s]).count();
-        if (ms > g_rx_timeout_ms) { rx_fail("RDMA exchange %llu: no answer from the peer rank for %ld ms (QE_RDMA_TIMEOUT_MS=%d)", (unsigned long long)m, ms, g_rx_timeout_ms); return; }
+        if (ms > g_rx_timeout_ms) { rx_fail("RDMA exchange %llu: no answer from the peer rank for %ld ms (QE_RDMA_TIMEOUT_MS=%d)%s", (unsigned long long)m, ms, g_rx_timeout_ms, rails_missing(s, m)); return; }
     }
 }
 
 // One exchange: false when the message does not fit (the caller uses NCCL).
-static bool rx_sum(float* buf, size_t n, cudaStream_t st, int fmt = RX_FMT_SUM) {
+template<int Parts = 0, int Phase = 0>
+static bool rx_sum(float* buf, size_t n, cudaStream_t st, int fmt = RX_FMT_SUM, uint64_t prior = 0) {
+    static_assert(RX_SLOTS >= 4 && (Phase == 0 || Parts == 0 || Parts == 1 || Parts == 2));
     if (!g_rx || n > RX_SLOT_FLOATS || (n & 3)) return false;
-    const uint64_t seq = ++g_rx_seq; const int slot = (int)(seq % RX_SLOTS);
-    const uint64_t t = g_rx_tail.load(std::memory_order_relaxed);
-    rx_reserve(t,1);
-    g_rx_q[t % RX_Q] = {seq, (uint32_t)n, fmt};
-    g_rx_tail.store(t + 1, std::memory_order_release);
+    const uint64_t seq = Phase == 2 ? prior : ++g_rx_seq;
+    const int slot = int(seq % RX_SLOTS);
+    if constexpr (Phase != 2) {
+        const uint64_t t = g_rx_tail.load(std::memory_order_relaxed);
+        rx_reserve(t,1);
+        g_rx_q[t % RX_Q] = {seq, (uint32_t)n, fmt, rails_split[slot] = rx_two(n)};
+        g_rx_tail.store(t + 1, std::memory_order_release);
+    }
     const int nb = (int)std::min<size_t>((size_t)g_rx_blocks, (n / 4 + 255) / 256);
-    k_rx<false><<<nb, 256, 0, st>>>(buf, (int)n, fmt, g_rx_sb_d + (size_t)slot * RX_STRIDE, g_rx_mb_d + slot,
+    k_rx<false, Parts, Phase><<<nb, 256, 0, st>>>(buf, (int)n, fmt, g_rx_sb_d + (size_t)slot * RX_STRIDE, g_rx_mb_d + slot,
                             g_rx_rb_d + (size_t)slot * RX_STRIDE, g_rx_fl_d + slot, seq, g_rx_done, g_rx_st_d);
+    if constexpr (Phase != 1) if (rails_check && g_rails_up) {
+        const int form = Phase == 2 ? 2 : Parts != 0; const bool two = rails_split[slot], spoil = two && rails_fault == 5 + form && g_rx_phase.load() != 1 && !g_rx_st[18];
+        if (g_rx_phase.load() != 1) { rails_due[form]++; rails_mine[form] += two; }
+        k_rails_check<Parts><<<1, 256, 0, st>>>(buf, (int)n, fmt, g_rx_sb_d + (size_t)slot * RX_STRIDE, g_rx_rb_d + (size_t)slot * RX_STRIDE, g_rx_fl_d + slot, seq, g_rx_st_d, form, spoil);
+    }
     return true;
+}
+
+// buf spans two adjacent halves, each n words. Send ours and fill only the other.
+static void rx_hc_gather(float* buf, size_t n, cudaStream_t st) {
+    static_assert(WG_ROWS / 2 * (HH / 2) <= RX_SLOT_FLOATS && H % 8 == 0);
+    const bool ok = g_rank == 0 ? rx_sum<1>(buf, n, st, RX_FMT_ROWS)
+                                : rx_sum<-1>(buf + n, n, st, RX_FMT_ROWS);
+    if (!ok) abort();
 }
 
 // Device of the exchange: QE_RDMA_DEV, else the first device of NCCL_IB_HCA (the link NCCL itself
@@ -241,31 +324,55 @@ static std::string rx_device(int& port) {
     return "rocep1s0f1";
 }
 
-// Local resources: device, protection domain, queue pair, pinned buffers, GID. false + reason on failure.
-static bool rx_local(RxInfo& me, int& gidx, int& port, std::string& dev, char* why, size_t wn) {
-    dev = rx_device(port);
+// Device, protection domain, completion queue, queue pair. `name`: the variable that sets the device. false + reason on failure.
+static bool rx_queue(const std::string& dev, int port, const char* name, ibv_context*& ctx, ibv_pd*& pd, ibv_cq*& cq, ibv_qp*& qp, uint32_t& mtu, char* why, size_t wn) {
     int nd = 0; ibv_device** dl = ibv_get_device_list(&nd);
     if (!dl) { snprintf(why, wn, "ibv_get_device_list failed (%s)", strerror(errno)); return false; }
     std::string have;
     for (int i = 0; i < nd; i++) {
         const char* nm = ibv_get_device_name(dl[i]);
         have += std::string(i ? " " : "") + nm;
-        if (!g_rx_ctx && dev == nm) g_rx_ctx = ibv_open_device(dl[i]);
+        if (!ctx && dev == nm) ctx = ibv_open_device(dl[i]);
     }
     ibv_free_device_list(dl);
-    if (!g_rx_ctx) { snprintf(why, wn, "device %s not found or not openable (devices here: %s; set QE_RDMA_DEV)", dev.c_str(), have.empty() ? "none" : have.c_str()); return false; }
+    if (!ctx) { snprintf(why, wn, "device %s not found or not openable (devices here: %s; set %s)", dev.c_str(), have.empty() ? "none" : have.c_str(), name); return false; }
     ibv_port_attr pa{};
-    if (ibv_query_port(g_rx_ctx, port, &pa)) { snprintf(why, wn, "%s: cannot query port %d", dev.c_str(), port); return false; }
+    if (ibv_query_port(ctx, port, &pa)) { snprintf(why, wn, "%s: cannot query port %d", dev.c_str(), port); return false; }
     if (pa.state != IBV_PORT_ACTIVE) { snprintf(why, wn, "%s port %d is not active (state %d)", dev.c_str(), port, (int)pa.state); return false; }
-    me.mtu = (uint32_t)pa.active_mtu;
-    g_rx_pd = ibv_alloc_pd(g_rx_ctx);
-    if (!g_rx_pd) { snprintf(why, wn, "ibv_alloc_pd failed"); return false; }
-    g_rx_cq = ibv_create_cq(g_rx_ctx, 1024, nullptr, nullptr, 0);
-    if (!g_rx_cq) { snprintf(why, wn, "ibv_create_cq failed"); return false; }
-    ibv_qp_init_attr qa{}; qa.send_cq = g_rx_cq; qa.recv_cq = g_rx_cq; qa.qp_type = IBV_QPT_RC; qa.sq_sig_all = 0;
+    mtu = (uint32_t)pa.active_mtu;
+    pd = ibv_alloc_pd(ctx);
+    if (!pd) { snprintf(why, wn, "ibv_alloc_pd failed"); return false; }
+    cq = ibv_create_cq(ctx, 1024, nullptr, nullptr, 0);
+    if (!cq) { snprintf(why, wn, "ibv_create_cq failed"); return false; }
+    ibv_qp_init_attr qa{}; qa.send_cq = cq; qa.recv_cq = cq; qa.qp_type = IBV_QPT_RC; qa.sq_sig_all = 0;
     qa.cap.max_send_wr = 512; qa.cap.max_recv_wr = 1; qa.cap.max_send_sge = 1; qa.cap.max_recv_sge = 1; qa.cap.max_inline_data = 64;
-    g_rx_qp = ibv_create_qp(g_rx_pd, &qa);
-    if (!g_rx_qp) { snprintf(why, wn, "ibv_create_qp failed"); return false; }
+    qp = ibv_create_qp(pd, &qa);
+    if (!qp) { snprintf(why, wn, "ibv_create_qp failed"); return false; }
+    return true;
+}
+// RoCE v2 GID of the port: entry `gidx`, or if negative the IPv4-mapped one, whose index goes to gidx.
+static bool rx_gid(ibv_context* ctx, const std::string& dev, int port, int& gidx, ibv_gid& gid, char* why, size_t wn) {
+    if (gidx < 0) {
+        for (int i = 0; i < 32; i++) {
+            ibv_gid g{}; if (ibv_query_gid(ctx, port, i, &g)) break;
+            const uint8_t* r = g.raw;
+            bool v4 = !r[0] && !r[1] && !r[2] && !r[3] && !r[4] && !r[5] && !r[6] && !r[7] && !r[8] && !r[9] && r[10] == 0xff && r[11] == 0xff;
+            if (!v4) continue;
+            char p[256], ty[32] = {0};
+            snprintf(p, sizeof p, "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d", dev.c_str(), port, i);
+            FILE* f = fopen(p, "r"); if (!f) continue;
+            if (!fgets(ty, sizeof ty, f)) ty[0] = 0;
+            fclose(f);
+            if (strstr(ty, "v2")) { gidx = i; break; }
+        }
+    }
+    if (gidx < 0 || ibv_query_gid(ctx, port, gidx, &gid)) { snprintf(why, wn, "%s port %d has no RoCE v2 IPv4 GID (no address on the link? QE_RDMA_GID overrides)", dev.c_str(), port); return false; }
+    return true;
+}
+// Local resources: device, protection domain, queue pair, pinned buffers, GID. false + reason on failure.
+static bool rx_local(RxInfo& me, int& gidx, int& port, std::string& dev, char* why, size_t wn) {
+    dev = rx_device(port);
+    if (!rx_queue(dev, port, "QE_RDMA_DEV", g_rx_ctx, g_rx_pd, g_rx_cq, g_rx_qp, me.mtu, why, wn)) return false;
     const size_t bytes = (size_t)RX_SLOTS * RX_STRIDE * 4;
     CK(cudaHostAlloc((void**)&g_rx_sb, bytes, cudaHostAllocMapped)); CK(cudaHostAlloc((void**)&g_rx_rb, bytes, cudaHostAllocMapped));
     uint64_t *mb, *fl; uint32_t* sw;
@@ -279,44 +386,29 @@ static bool rx_local(RxInfo& me, int& gidx, int& port, std::string& dev, char* w
     g_rx_mr_rb = ibv_reg_mr(g_rx_pd, g_rx_rb, bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     g_rx_mr_fl = ibv_reg_mr(g_rx_pd, fl, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!g_rx_mr_sb || !g_rx_mr_rb || !g_rx_mr_fl) { snprintf(why, wn, "ibv_reg_mr failed (%s; memlock limit?)", strerror(errno)); return false; }
-    // RoCE v2 GID: the IPv4-mapped entry of the port (QE_RDMA_GID overrides the index)
     gidx = getenv("QE_RDMA_GID") ? atoi(getenv("QE_RDMA_GID")) : -1;
     ibv_gid gid{};
-    if (gidx < 0) {
-        for (int i = 0; i < 32; i++) {
-            ibv_gid g{}; if (ibv_query_gid(g_rx_ctx, port, i, &g)) break;
-            const uint8_t* r = g.raw;
-            bool v4 = !r[0] && !r[1] && !r[2] && !r[3] && !r[4] && !r[5] && !r[6] && !r[7] && !r[8] && !r[9] && r[10] == 0xff && r[11] == 0xff;
-            if (!v4) continue;
-            char p[256], ty[32] = {0};
-            snprintf(p, sizeof p, "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d", dev.c_str(), port, i);
-            FILE* f = fopen(p, "r"); if (!f) continue;
-            if (!fgets(ty, sizeof ty, f)) ty[0] = 0;
-            fclose(f);
-            if (strstr(ty, "v2")) { gidx = i; break; }
-        }
-    }
-    if (gidx < 0 || ibv_query_gid(g_rx_ctx, port, gidx, &gid)) { snprintf(why, wn, "%s port %d has no RoCE v2 IPv4 GID (no address on the link? QE_RDMA_GID overrides)", dev.c_str(), port); return false; }
+    if (!rx_gid(g_rx_ctx, dev, port, gidx, gid, why, wn)) return false;
     me.qpn = g_rx_qp->qp_num; me.psn = 0x1234 + g_rank; me.rkey_rb = g_rx_mr_rb->rkey; me.rkey_fl = g_rx_mr_fl->rkey;
     me.rb = (uint64_t)g_rx_rb; me.fl = (uint64_t)fl; memcpy(me.gid, gid.raw, 16);
     return true;
 }
 
 // Queue pair to the peer (path MTU: the smaller of the two ports' active MTU).
-static bool rx_connect(const RxInfo& me, int gidx, int port, char* why, size_t wn) {
+static bool rx_connect(ibv_qp* qp, const RxInfo& me, const RxInfo& peer, int gidx, int port, char* why, size_t wn) {
     ibv_qp_attr a{};
     a.qp_state = IBV_QPS_INIT; a.pkey_index = 0; a.port_num = port; a.qp_access_flags = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_LOCAL_WRITE;
-    if (ibv_modify_qp(g_rx_qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) { snprintf(why, wn, "queue pair INIT failed (%s)", strerror(errno)); return false; }
-    a = {}; a.qp_state = IBV_QPS_RTR; a.path_mtu = (ibv_mtu)std::min<uint32_t>({me.mtu, g_rx_peer.mtu, (uint32_t)IBV_MTU_4096});
-    a.dest_qp_num = g_rx_peer.qpn; a.rq_psn = g_rx_peer.psn;
+    if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) { snprintf(why, wn, "queue pair INIT failed (%s)", strerror(errno)); return false; }
+    a = {}; a.qp_state = IBV_QPS_RTR; a.path_mtu = (ibv_mtu)std::min<uint32_t>({me.mtu, peer.mtu, (uint32_t)IBV_MTU_4096});
+    a.dest_qp_num = peer.qpn; a.rq_psn = peer.psn;
     a.max_dest_rd_atomic = 1; a.min_rnr_timer = 12;
-    a.ah_attr.is_global = 1; memcpy(a.ah_attr.grh.dgid.raw, g_rx_peer.gid, 16); a.ah_attr.grh.sgid_index = gidx; a.ah_attr.grh.hop_limit = 1;
+    a.ah_attr.is_global = 1; memcpy(a.ah_attr.grh.dgid.raw, peer.gid, 16); a.ah_attr.grh.sgid_index = gidx; a.ah_attr.grh.hop_limit = 1;
     a.ah_attr.port_num = port;
-    if (ibv_modify_qp(g_rx_qp, &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER)) {
+    if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER)) {
         snprintf(why, wn, "queue pair RTR failed (%s)", strerror(errno)); return false;
     }
     a = {}; a.qp_state = IBV_QPS_RTS; a.timeout = 14; a.retry_cnt = 7; a.rnr_retry = 7; a.sq_psn = me.psn; a.max_rd_atomic = 1;
-    if (ibv_modify_qp(g_rx_qp, &a, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC)) {
+    if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC)) {
         snprintf(why, wn, "queue pair RTS failed (%s)", strerror(errno)); return false;
     }
     return true;
@@ -326,21 +418,28 @@ static bool rx_connect(const RxInfo& me, int gidx, int port, char* why, size_t w
 // that does not carry the writes ends in the time-out, a wrong sum in a mismatch: both make rx_init
 // fall back. QE_RDMA_SELFTEST_FAIL=<rank> makes that rank report a failure (fault injection).
 static bool rx_selftest(char* why, size_t wn) {
-    struct Case { size_t n; int fmt; } cases[] = {{2048, RX_FMT_SUM}, {RX_SLOT_FLOATS, RX_FMT_SUM}, {(size_t)5 * 5 * H + 4, RX_FMT_MOE8}, {4096, RX_FMT_SUM}};
+    struct Case { size_t n; int fmt; } cases[] = {{2048, RX_FMT_SUM}, {RX_SLOT_FLOATS, RX_FMT_SUM}, {(size_t)5 * 64 * H + 4, RX_FMT_MOE8}, {4096, RX_FMT_SUM},
+                                                 {64 * HH, RX_FMT_ROWS}, {(size_t)rx_moec_n(32), RX_FMT_MOEC}};
+    static_assert(64 * HH <= RX_SLOT_FLOATS && 2 * rx_moec_n(32) - 32 * H <= RX_SLOT_FLOATS);
+    const bool two = g_rails_up;  // with two functions, also the compact format, and twice: every slot crosses in two halves
+    const int least = g_rails_min; g_rails_min = 16;
     float* buf; CK(cudaMalloc(&buf, RX_SLOT_FLOATS * 4));
     cudaStream_t ts; CK(cudaStreamCreate(&ts));
     std::vector<uint32_t> h(RX_SLOT_FLOATS), r(RX_SLOT_FLOATS);
     auto pat = [](int rank, int it, size_t i) { return (float)((i * 7 + it * 13 + rank * 1000003) % 9973) * 0.37f; };
     auto bits = [](int rank, int it, size_t i) { return (uint32_t)((i * 2654435761u + it * 40503u) ^ (rank ? 0x5a5a0000u : 0x0000a5a5u)); };
     bool ok = true; int it = 0;
-    for (const Case& c : cases) {
-        const size_t nsum = c.fmt == RX_FMT_MOE8 ? (c.n - 4) / 5 : c.n;
+    for (int round = 0; ok && round < (two ? 2 : 1); round++) for (const Case& c : cases) {
+        const bool gather = c.fmt == RX_FMT_ROWS, compact = c.fmt == RX_FMT_MOEC;
+        if ((gather && !g_hc_decode) || (compact && !two)) continue;
+        const size_t nsum = compact ? 32 * H : gather ? 0 : c.fmt == RX_FMT_MOE8 ? (c.n - 4) / 5 : c.n;
         for (size_t i = 0; i < c.n; i++) {
             if (i < nsum) { float f = pat(g_rank, it, i); memcpy(&h[i], &f, 4); }
             else h[i] = bits(g_rank, it, i);
         }
         CK(cudaMemcpy(buf, h.data(), c.n * 4, cudaMemcpyHostToDevice));
-        rx_sum(buf, c.n, ts, c.fmt);
+        if (gather) rx_hc_gather(buf, c.n / 2, ts);
+        else rx_sum(buf, c.n, ts, c.fmt);
         for (;;) {  // the kernel waits for the peer: the host bounds the wait
             const cudaError_t q = cudaStreamQuery(ts);
             if (q == cudaSuccess) break;
@@ -348,13 +447,16 @@ static bool rx_selftest(char* why, size_t wn) {
             rx_watch_tick();
             usleep(200);
         }
-        CK(cudaMemcpy(r.data(), buf, c.n * 4, cudaMemcpyDeviceToHost));
+        const size_t out = compact ? 2 * c.n - nsum : c.n;  // the peer's rows land after this rank's packet
+        CK(cudaMemcpy(r.data(), buf, out * 4, cudaMemcpyDeviceToHost));
         rx_watch_tick();
         if (g_rx_bad.load()) { snprintf(why, wn, "self-test exchange %d (%zu floats, format %d): %s", it + 1, c.n, c.fmt, g_rx_why); ok = false; break; }
         size_t wrong = 0;
-        for (size_t i = 0; i < c.n; i++) {
+        for (size_t i = 0; i < out; i++) {
             uint32_t ex;
             if (i < nsum) { volatile float a = pat(g_rank, it, i), o = pat(1 - g_rank, it, i); volatile float s = a + o; float sv = s; memcpy(&ex, &sv, 4); }  // volatile: no host fma contraction
+            else if (gather) ex = bits(i >= c.n / 2, it, i);
+            else if (compact) ex = i < c.n ? h[i] : bits(1 - g_rank, it, nsum + i - c.n);
             else ex = bits(0, it, i) | bits(1, it, i);
             if (r[i] != ex) wrong++;
         }
@@ -362,6 +464,8 @@ static bool rx_selftest(char* why, size_t wn) {
         it++;
     }
     CK(cudaStreamDestroy(ts)); CK(cudaFree(buf));
+    g_rails_min = least; for (int f = 0; f < 3; f++) { rails_tested[f] = g_rx_st[9 + f]; rails_tested[3 + f] = g_rx_st[15 + f]; }
+    if (two && rails_fault == 3) { rails_applied = true; if (ok && g_rank == 1) { snprintf(why, wn, "refused with two functions (QE_RDMA_RAILS_FAULT=3)"); ok = false; } }
     if (ok && getenv("QE_RDMA_SELFTEST_FAIL") && atoi(getenv("QE_RDMA_SELFTEST_FAIL")) == g_rank) { snprintf(why, wn, "self-test failure injected (QE_RDMA_SELFTEST_FAIL)"); ok = false; }
     return ok;
 }
@@ -369,7 +473,10 @@ static bool rx_selftest(char* why, size_t wn) {
 static void rx_teardown() {
     g_rx_phase = 0; g_rx = false;
     g_rx_stop = true; if (g_rx_thread.joinable()) g_rx_thread.join();
+    delete pass_trace::meter; pass_trace::meter = nullptr;
+#line 434
     cudaDeviceSynchronize();  // a released kernel may still be finishing
+    rails_close();
     if (g_rx_qp) ibv_destroy_qp(g_rx_qp);
     for (ibv_mr* m : {g_rx_mr_sb, g_rx_mr_rb, g_rx_mr_fl}) if (m) ibv_dereg_mr(m);
     if (g_rx_cq) ibv_destroy_cq(g_rx_cq);
@@ -379,22 +486,34 @@ static void rx_teardown() {
     if (g_rx_done) cudaFree(g_rx_done);
     g_rx_qp = nullptr; g_rx_mr_sb = g_rx_mr_rb = g_rx_mr_fl = nullptr; g_rx_cq = nullptr; g_rx_pd = nullptr; g_rx_ctx = nullptr;
     g_rx_sb = g_rx_rb = nullptr; g_rx_mb = g_rx_fl = nullptr; g_rx_st = nullptr; g_rx_done = nullptr;
-    g_rx_bad = false; g_rx_seq = 0; g_rx_tail = 0; g_rx_consumed = 0;
+    g_rx_bad = false; g_rx_seq = 0; g_rx_tail = 0; g_rx_consumed = 0; memset(g_rx_pend, 0, sizeof g_rx_pend);
 }
 
-// Both ranks' status of a set-up stage, over NCCL: true when both succeeded. Either rank's failure makes
-// both fall back, so the two ranks always use the same exchange path.
-static bool rx_agree(bool ok, const char* stage, const char* why) {
+// Status of a set-up stage on both ranks, over NCCL.
+static bool rx_both(bool ok) {
     int* d; CK(cudaMalloc(&d, 2 * sizeof(int)));
     int v = ok ? 1 : 0, all[2];
     CK(cudaMemcpy(d + g_rank, &v, sizeof(int), cudaMemcpyHostToDevice));
     NC(ncclAllGather(d + g_rank, d, 1, ncclInt, g_comm, 0));
     CK(cudaDeviceSynchronize());
     CK(cudaMemcpy(all, d, sizeof(all), cudaMemcpyDeviceToHost)); CK(cudaFree(d));
-    if (all[0] && all[1]) return true;
+    return all[0] && all[1];
+}
+static void rx_swap(const RxInfo& me, RxInfo (&all)[2]) {
+    // exchange through NCCL (both ranks already share a communicator); a rank that failed still takes part
+    RxInfo* d; CK(cudaMalloc(&d, 2 * sizeof(RxInfo)));
+    CK(cudaMemcpy(d + g_rank, &me, sizeof(me), cudaMemcpyHostToDevice));
+    NC(ncclAllGather(d + g_rank, d, sizeof(RxInfo), ncclUint8, g_comm, 0));
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(all, d, sizeof(all), cudaMemcpyDeviceToHost)); CK(cudaFree(d));
+}
+// Both ranks' status of a set-up stage, over NCCL: true when both succeeded. Either rank's failure makes
+// both fall back, so the two ranks always use the same exchange path.
+static bool rx_agree(bool ok, const char* stage, const char* why) {
+    if (rx_both(ok)) return true;
     if (!ok) fprintf(stderr, "rank %d: RDMA exchange not available (%s: %s)\n", g_rank, stage, why);
     else fprintf(stderr, "rank %d: RDMA exchange not available: rank %d failed its %s (see its log)\n", g_rank, 1 - g_rank, stage);
-    fprintf(stderr, "rank %d: both ranks fall back to the NCCL exchange; whole-expert placement (QE_MOE_WHOLE) is off\n", g_rank);
+    if (!g_rails_up) fprintf(stderr, "rank %d: both ranks fall back to the NCCL exchange; whole-expert placement (QE_MOE_WHOLE) is off\n", g_rank);
     rx_teardown();
     return false;
 }
@@ -407,12 +526,7 @@ static bool rx_init() {
     if (getenv("QE_RDMA_TIMEOUT_MS")) g_rx_timeout_ms = atoi(getenv("QE_RDMA_TIMEOUT_MS"));
     RxInfo me{};
     me.ok = rx_local(me, gidx, port, dev, why, sizeof why) ? 1 : 0;
-    // exchange through NCCL (both ranks already share a communicator); a rank that failed still takes part
-    RxInfo* d; CK(cudaMalloc(&d, 2 * sizeof(RxInfo)));
-    CK(cudaMemcpy(d + g_rank, &me, sizeof(me), cudaMemcpyHostToDevice));
-    NC(ncclAllGather(d + g_rank, d, sizeof(RxInfo), ncclUint8, g_comm, 0));
-    CK(cudaDeviceSynchronize());
-    RxInfo all[2]; CK(cudaMemcpy(all, d, sizeof(all), cudaMemcpyDeviceToHost)); CK(cudaFree(d));
+    RxInfo all[2]; rx_swap(me, all);
     g_rx_peer = all[1 - g_rank];
     if (!all[0].ok || !all[1].ok) {
         if (!me.ok) fprintf(stderr, "rank %d: RDMA exchange not available (%s)\n", g_rank, why);
@@ -422,19 +536,29 @@ static bool rx_init() {
         return false;
     }
     // both queue pairs must be ready before the first write: the status round trip also orders that
-    if (!rx_agree(rx_connect(me, gidx, port, why, sizeof why), "queue pair connection", why)) return false;
+    if (!rx_agree(rx_connect(g_rx_qp, me, g_rx_peer, gidx, port, why, sizeof why), "queue pair connection", why)) return false;
+    rails_setup(dev);
     CK(cudaMalloc(&g_rx_done, 4)); CK(cudaMemset(g_rx_done, 0, 4));
     if (getenv("QE_RDMA_BLOCKS")) g_rx_blocks = std::max(1, atoi(getenv("QE_RDMA_BLOCKS")));
     g_rx_stop = false; g_rx_bad = false; g_rx_phase = 1;
-    g_rx_thread = std::thread(rx_proxy);
+    if (pass_trace::period) {
+        pass_trace::meter = new pass_trace::Meter;
+        g_rx_thread = std::thread(g_rails_up ? rx_proxy<true, true> : rx_proxy<true, false>);
+    } else g_rx_thread = std::thread(g_rails_up ? rx_proxy<false, true> : rx_proxy<false, false>);
+#line 492
     if (const char* c = getenv("QE_RDMA_CPU")) {
         cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(atoi(c), &cs); pthread_setaffinity_np(g_rx_thread.native_handle(), sizeof(cs), &cs);
     }
     g_rx = true;  // rx_sum is usable for the self-test
-    const bool st_ok = rx_selftest(why, sizeof why);
-    if (!rx_agree(st_ok, "link self-test", why)) return false;
+    const bool two = g_rails_up, st_ok = rx_selftest(why, sizeof why);
+    if (!rx_agree(st_ok, two ? "self-test with two functions" : "link self-test", why)) {
+        if (!two) return false;
+        rails_give_up("the self-test failed with two functions");  // the first one may still be good: once more without the second
+        return rx_init();
+    }
     g_rx_thread.detach();
     g_rx_phase = 2;
+    if (g_rx_bad.load()) rx_fail("%s", std::string(g_rx_why).c_str());  // lost since the last look of the self-test: the proxy has left
     fprintf(stderr, "rank %d: RDMA exchange ready (%s port %d, gid %d, path MTU %d, self-test passed, time-out %d ms)\n", g_rank, dev.c_str(), port, gidx,
             128 << std::min<uint32_t>({me.mtu, g_rx_peer.mtu, (uint32_t)IBV_MTU_4096}), g_rx_timeout_ms);
     return true;
@@ -453,10 +577,42 @@ static void capture_rx(float* buf,size_t n,cudaStream_t st,std::vector<uint32_t>
     k_rx<true><<<nb,256,0,st>>>(buf,int(n),fmt,g_rx_sb_d,g_rx_mb_d,g_rx_rb_d,g_rx_fl_d,pkts.size(),g_rx_done,g_rx_st_d);
 }
 static void submit_rx(const std::vector<uint32_t>& pkts,cudaStream_t st) {
+    if (rails_check) { fprintf(stderr, "rank %d QE_RDMA_RAILS_CHECK does not compare the exchanges of a captured pass (QE_GRAPH_RX, QE_FUSE_AB)\n", g_rank); fflush(stderr); _exit(2); }
     const uint64_t tail=g_rx_tail.load(std::memory_order_relaxed);
     rx_reserve(tail,pkts.size());
     set_graph_rx_base<<<1,1,0,st>>>(g_rx_seq);
     for(size_t i=0;i<pkts.size();++i)
-        g_rx_q[(tail+i)%RX_Q]={++g_rx_seq,pkts[i]&0xfffffu,(int)(pkts[i]>>20)};
+        g_rx_q[(tail+i)%RX_Q]={++g_rx_seq,pkts[i]&0xfffffu,(int)(pkts[i]>>20),rx_two(pkts[i]&0xfffffu)};
     g_rx_tail.store(tail+pkts.size(),std::memory_order_release);
+}
+
+// exacta comm with QE_RDMA_RAILS=2: one exchange after the other, on one function and on two, there and back (1 2 2 1) at each size.
+static void rails_bench(float* buf, cudaStream_t st, int reps) {
+    if (!g_rails_up) return;
+    const int least = g_rails_min; g_rails_min = 16;
+    for (size_t n : {16384ul, 32768ul, 65536ul, 131072ul, 262144ul, RX_SLOT_FLOATS}) {
+        double us[2] = {}; std::vector<uint32_t> h(n), r(n);
+        for (int it = 0; it < 16; it++) {  // the peer's words, other ones each time, on one function and on two
+            auto word = [&](int rank, size_t i) { return uint32_t((i * 2654435761u + it * 40503u) ^ (rank ? 0x5a5a0000u : 0xa5a5u)); };
+            g_rails = 1 + (it >> 1 & 1);
+            for (size_t i = 0; i < n; i++) h[i] = word(g_rank, i);
+            CK(cudaMemcpy(buf, h.data(), n * 4, cudaMemcpyHostToDevice));
+            if (!rx_sum(buf, n, st, RX_FMT_MOE8)) abort();
+            CK(cudaStreamSynchronize(st)); rails_verdict(); CK(cudaMemcpy(r.data(), buf, n * 4, cudaMemcpyDeviceToHost));
+            size_t bad = 0; for (size_t i = (n - 4) / 5; i < n; i++) bad += r[i] != (word(0, i) | word(1, i));
+            if (bad) { fprintf(stderr, "rank %d RAILS %zu KiB, %d function(s): %zu wrong words\n", g_rank, n * 4 / 1024, g_rails, bad); fflush(stderr); _exit(1); }
+        }
+        if (rails_check) { fprintf(stderr, "rank %d RAILS %zu KiB: the right words on one function and on two (not timed with QE_RDMA_RAILS_CHECK=1)\n", g_rank, n * 4 / 1024); continue; }
+        for (int two : {0, 1, 1, 0}) {
+            g_rails = 1 + two;
+            for (int i = 0; i < 50; i++) rx_sum(buf, n, st);
+            CK(cudaStreamSynchronize(st));
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < reps; i++) rx_sum(buf, n, st);
+            CK(cudaStreamSynchronize(st));
+            us[two] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps / 2;
+        }
+        fprintf(stderr, "rank %d RAILS %zu KiB: one function %.1f us, two %.1f us\n", g_rank, n * 4 / 1024, us[0], us[1]);
+    }
+    g_rails = 2; g_rails_min = least;
 }

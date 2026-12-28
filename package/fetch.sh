@@ -77,7 +77,7 @@ same_index() {
   [ "$h" = "$w" ]
 }
 # Same storage on both nodes (the worker mounts the head's directory over NFS, for instance): nothing to copy.
-mark=".qengine-shared-$$-$RANDOM"
+mark=".exacta-shared-$$-$RANDOM"
 shared=0
 if touch "$MODEL_DIR/$mark" 2>/dev/null; then
   W "test -e '$WORKER_MODEL_DIR/$mark'" 2>/dev/null && shared=1
@@ -118,10 +118,21 @@ else
     [ -n "$DRAFT_HF_REPO" ] || fail "draft head $DRAFT_HEAD missing and DRAFT_HF_REPO is empty"
     mkdir -p "$(dirname "$DRAFT_HEAD")" || fail "cannot create $(dirname "$DRAFT_HEAD")"
     tmpd=$(mktemp -d "$(dirname "$DRAFT_HEAD")/.dl.XXXXXX") || fail "mktemp failed"
-    "$VENV/bin/python" -c 'import sys; from huggingface_hub import hf_hub_download as d; print(d(sys.argv[1], sys.argv[2], local_dir=sys.argv[3]))' \
-      "$DRAFT_HF_REPO" "$DRAFT_FILE" "$tmpd" >/dev/null || { rm -rf "$tmpd"; fail "download of $DRAFT_HF_REPO/$DRAFT_FILE failed"; }
+    fetch_draft() {
+      "$VENV/bin/python" -c 'import sys; from huggingface_hub import hf_hub_download as d; d(sys.argv[1], sys.argv[2], local_dir=sys.argv[3])' \
+        "$1" "$DRAFT_FILE" "$tmpd"
+    }
+    repo=$DRAFT_HF_REPO
+    if ! fetch_draft "$repo"; then
+      rm -rf "$tmpd"
+      [ "$repo" = noxalis/exacta-mtp2 ] || fail "download of $repo/$DRAFT_FILE failed"
+      repo=noxalis/qengine-mtp2
+      note "retrying with $repo"
+      tmpd=$(mktemp -d "$(dirname "$DRAFT_HEAD")/.dl.XXXXXX") || fail "mktemp failed"
+      fetch_draft "$repo" || { rm -rf "$tmpd"; fail "download of $repo/$DRAFT_FILE failed"; }
+    fi
     mv -f "$tmpd/$DRAFT_FILE" "$DRAFT_HEAD" && rm -rf "$tmpd" || fail "cannot write $DRAFT_HEAD"
-    ok "downloaded $DRAFT_HF_REPO/$DRAFT_FILE"
+    ok "downloaded $repo/$DRAFT_FILE"
   fi
   got=$(sha_of "$DRAFT_HEAD")
   if [ -n "$DRAFT_SHA256" ]; then

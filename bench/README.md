@@ -1,7 +1,7 @@
 # Benchmarks and proofs
 
 Everything here runs on the head node with Python 3 and its standard library, against the HTTP API.
-Site values come from `../package/qengine.conf`. `URL` below is `http://127.0.0.1:<API_PORT>` and
+Site values come from `../package/exacta.conf`. `URL` below is `http://127.0.0.1:<API_PORT>` and
 `MODEL` the served name (`qengine` in the configuration template).
 
 The two machines hold one engine at a time. A comparison is therefore always: start engine A, measure,
@@ -16,7 +16,7 @@ stop it, start engine B, measure with **the same script**, the same day.
 | `reread.py` | a reference engine re-reads qengine's greedy tokens; reference samples | a vLLM endpoint |
 | `dist.py` | sampling-distribution tests on those samples | files only |
 | `fidelity/` | teacher-forced fidelity against an FP32 reference | see below |
-| `offline_tp2.sh` | runs `qengine score`, `dump` or `generate` on both nodes | service stopped |
+| `offline_tp2.sh` | runs `exacta score`, `dump` or `generate` on both nodes | service stopped |
 | `page/` | HTML page replaying recorded four-agent builds | files only |
 | `prompts.py`, `published.json` | the prompts; the published figures with their sources and defects | |
 | `../tests/` | `exactness_test.py`, `seeded_test.py`, `sampler_test.py`, `api_test.py` | service running |
@@ -40,7 +40,7 @@ figures can be compared; the group below it is the method to quote from now on.
 ## 2. Speed (`speed.py`)
 
 ```bash
-python3 speed.py --url URL --model MODEL --conf ../package/qengine.conf --out qengine.json
+python3 speed.py --url URL --model MODEL --conf ../package/exacta.conf --out qengine.json
 python3 speed.py --url VLLM_URL --model VLLM_MODEL --engine-note "vLLM tuned: baselines/vllm/bin/serve.py start, image …" --out vllm.json
 ```
 
@@ -50,7 +50,7 @@ python3 speed.py --url VLLM_URL --model VLLM_MODEL --engine-note "vLLM tuned: ba
   retrained draft head was trained (`prompts.py` explains what that does and does not guarantee).
 - 500-token and 4000-token runs; temperature 0 and 0.6; thinking disabled.
 - Median, quartiles, minimum and maximum over the prompts, never a single run.
-- Concurrency 1, 2, 4, 8 with a different prompt in every stream. 8 exceeds qengine's four slots on
+- Concurrency 1, 2, 4, 8 with a different prompt in every stream. 8 exceeds the four slots of v0.1 (32 since v0.2.0) on
   purpose: the queue then shows in the time to first token.
 - Time to first token for prompts of about 1000, 8000 and 32000 tokens (the last one needs
   `MAX_CONTEXT` above 32768, otherwise it is recorded as refused), each with a different text.
@@ -70,9 +70,14 @@ same link. Flags common to all three, from `baselines/vllm/bin/serve.py`: `--ten
 --gpu-memory-utilization 0.68 --kv-cache-memory 27917287424 --disable-flashinfer-autotune
 --enable-prefix-caching --language-model-only`, plus the tool and reasoning parsers.
 
+**`--disable-flashinfer-autotune` makes vLLM start faster; the [vLLM page for this model](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
+says to remove it "for the best prefill speed".** Every vLLM run of this comparison had it, and its effect on these
+loads is not measured: vLLM may read prompts faster than these figures say. It was measured on 28 December 2026 on other loads: 0.5 % slower to 3.0 % faster without it, one gap of eight
+separated from noise ([CHANGELOG.md](../CHANGELOG.md), "Measured against vLLM"). To run without it, add `--drop=--disable-flashinfer-autotune` to the commands below.
+
 | Name in the tables | Command | What it is |
 |---|---|---|
-| vLLM tuned ("best known") | `python3 baselines/vllm/bin/serve.py start` | every patch of `baselines/vllm/patches/manifest.json` mounted; `--speculative-config {"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4"}`; `--kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8` |
+| vLLM tuned ("best known" in some data files: the setting we tuned the most) | `python3 baselines/vllm/bin/serve.py start` | every patch of `baselines/vllm/patches/manifest.json` mounted; `--speculative-config {"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4"}`; `--kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8` |
 | vLLM stock, FP8 cache | `python3 baselines/vllm/bin/serve.py start --no-patch --spec none` | no patch, no speculative decoding, FP8 attention cache |
 | vLLM stock, BF16 cache | `python3 baselines/vllm/bin/serve.py start --no-patch --spec none --drop=--kv-cache-dtype --drop=--attention-config.indexer_kv_dtype` | the same without the two FP8 flags |
 
@@ -109,7 +114,7 @@ python3 ../tests/seeded_test.py --url URL --model MODEL --out seeded.json
 `MAX_CONTEXT` of 8192 or more), temperature 0. Reference: 1 draft, alone. Compared with: 4 and 7
 drafts alone, and four concurrent streams with different prompts and draft counts 1 to 7, with
 sampled requests mixed in. Any difference is a failure. The service cannot decode without drafts;
-the engine's non-speculative mode is `qengine generate`, one prompt per model load:
+the engine's non-speculative mode is `exacta generate`, one prompt per model load:
 `--write-generate DIR`, then `offline_tp2.sh generate` and `exactness_test.py check-generate DIR`
 compare a few prompts with it (see the script's header for why a difference there is not necessarily
 a fault of the drafts).

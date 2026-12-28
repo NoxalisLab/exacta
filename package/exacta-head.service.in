@@ -2,14 +2,14 @@
 # either the engine or the HTTP front exits.
 #
 # Install (replace the two paths and the user; the user needs docker and key-based SSH to the worker):
-#   sed -e 's|@PKG_DIR@|/path/to/qengine/package|g' -e 's|@USER@|youruser|g' \
-#       qengine-head.service.in | sudo tee /etc/systemd/system/qengine-head.service
-#   sudo systemctl daemon-reload && sudo systemctl enable --now qengine-head
+#   sed -e 's|@PKG_DIR@|/path/to/repo/engine/package|g' -e 's|@USER@|youruser|g' \
+#       exacta-head.service.in | sudo tee /etc/systemd/system/exacta-head.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now exacta-head
 #
 # start.sh exits with status 3 when another engine or a vLLM container occupies the machines; the unit
 # then stays failed instead of retrying (RestartPreventExitStatus), so it never fights another service.
 [Unit]
-Description=qengine, Qwen4-35B-A3B BF16 on two DGX Spark (head: rank 0 and HTTP front; starts rank 1 over SSH)
+Description=Exacta, Qwen4-35B-A3B BF16 on two DGX Spark (head: rank 0 and HTTP front; starts rank 1 over SSH)
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
@@ -17,7 +17,7 @@ Requires=docker.service
 [Service]
 Type=simple
 User=@USER@
-Environment=QE_CONF=@PKG_DIR@/qengine.conf
+Environment=EXA_CONF=@PKG_DIR@/exacta.conf
 ExecStart=@PKG_DIR@/start.sh --foreground
 # The unit counts as started once GET /health answers (the model takes about 170 s to load).
 ExecStartPost=@PKG_DIR@/status.sh --wait 900

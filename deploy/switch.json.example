@@ -1,0 +1,6 @@
+{
+  "models": [
+    {"name": "qwen4", "aliases": ["Qwen4-35B-A3B"], "url": "http://127.0.0.1:8011"},
+    {"name": "second", "aliases": [], "url": "http://127.0.0.1:8012"}
+  ]
+}

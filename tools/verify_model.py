@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks of a BF16 checkpoint before qengine loads it.
+"""Checks of a BF16 checkpoint before Exacta loads it.
 
   verify_model.py checksums MODEL_DIR [--hf-repo REPO] [--revision REV] [--write-manifest]
       sha256 (git blob id for small files) of every file of the checkpoint against an expected value, taken from (first found):
@@ -12,8 +12,8 @@
       that the copy on the worker can be checked offline with the same command.
 
   verify_model.py x12 MODEL_DIR [--files N] [--tensors N]
-      Losslessness of qengine's 12-bit weight format ("x12"), checked on the CPU on the real weights.
-      qengine repacks every BF16 matrix to x12 while loading (src/engine.cu, pack(); there is no converted
+      Losslessness of Exacta's 12-bit weight format ("x12"), checked on the CPU on the real weights.
+      Exacta repacks every BF16 matrix to x12 while loading (src/engine.cu, pack(); there is no converted
       copy on disk): per matrix, a window of 15 consecutive exponents is chosen; a weight inside the window
       is stored as 1 byte (sign + 7 mantissa bits) and a 4-bit exponent code, any other non-zero weight is
       kept verbatim in a per-row escape list. This command applies the same rule to each BF16 matrix and
@@ -100,7 +100,7 @@ def expected_from_hf_cache(d):
 
 def expected_from_hf_api(repo, revision):
     url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1"
-    req = urllib.request.Request(url, headers={"User-Agent": "qengine-verify"})
+    req = urllib.request.Request(url, headers={"User-Agent": "exacta-verify"})
     tok = os.environ.get("HF_TOKEN")
     if tok:
         req.add_header("Authorization", "Bearer " + tok)

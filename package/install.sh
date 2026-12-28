@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install qengine on a pair of DGX Spark. Run on the head, from a checkout of this repository.
+# Install Exacta on a pair of DGX Spark. Run on the head, from a checkout of this repository.
 #
 #   install.sh --check         only the checks (changes nothing on either machine)
 #   install.sh                 fetch.sh first (checkpoint and draft head on both nodes, downloaded from
@@ -43,7 +43,7 @@ note() { echo "  note  $*"; }
 NODE_CHECK='
 ok()  { echo "  ok    $*"; }
 bad() { echo "  FAIL  $*"; }
-if [ -x "$NVCC" ]; then ok "nvcc: $("$NVCC" --version | grep -i release | head -1)"; else bad "nvcc not found at $NVCC (CUDA toolkit; set NVCC in qengine.conf)"; fi
+if [ -x "$NVCC" ]; then ok "nvcc: $("$NVCC" --version | grep -i release | head -1)"; else bad "nvcc not found at $NVCC (CUDA toolkit; set NVCC in exacta.conf)"; fi
 if gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1) && [ -n "$gpu" ]; then
   cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1)
   if [ "$cap" = 12.1 ]; then ok "GPU $gpu, compute capability 12.1 (sm_121a)"
@@ -115,7 +115,10 @@ else
 fi
 if [ "$MODE" != check ]; then
   if qe_head_running || [ -n "$(qe_worker_pids 2>/dev/null)" ] || \
-     pgrep -x qengine 2>/dev/null | while read -r p; do [ "$(readlink -f /proc/$p/exe 2>/dev/null)" = "$(readlink -f "$QE_DIR/qengine" 2>/dev/null)" ] && echo y; done | grep -q y; then
+     pgrep -x "(exacta|qengine)" 2>/dev/null | while read -r p; do
+       exe=$(readlink -f "/proc/$p/exe" 2>/dev/null) || continue
+       if [ "$exe" = "$(readlink -f "$QE_DIR/exacta")" ] || [ "$exe" = "$(readlink -f "$QE_DIR/qengine")" ]; then echo y; fi
+     done | grep -q y; then
     bad "this installation's engine is running: package/stop.sh first"
   fi
 fi
@@ -154,11 +157,11 @@ scp -q -o BatchMode=yes "$QE_DIR/nccl/nccl.h" "$QE_DIR/nccl/libnccl.so.2" "$WORK
 
 # ---- sources and build --------------------------------------------------------------------------------
 echo "== build"
-SRC_SUM='cd "$D/src" && cat $(ls *.cu *.cuh *.hpp | LC_ALL=C sort) | sha256sum | cut -d" " -f1'
-rm -f "$QE_DIR"/src/*.cu "$QE_DIR"/src/*.cuh "$QE_DIR"/src/*.hpp
-cp "$ENGINE_DIR"/src/*.cu "$ENGINE_DIR"/src/*.cuh "$ENGINE_DIR"/src/*.hpp "$QE_DIR/src/" || die "cannot copy the sources"
-W "rm -f '$WORKER_QE_DIR'/src/*.cu '$WORKER_QE_DIR'/src/*.cuh '$WORKER_QE_DIR'/src/*.hpp" \
-  && scp -q -o BatchMode=yes "$QE_DIR"/src/* "$WORKER_SSH:$WORKER_QE_DIR/src/" || die "cannot copy the sources to the worker"
+SRC_SUM='cd "$D/src" && cat $(find . -name "*.cu" -o -name "*.cuh" -o -name "*.hpp" | LC_ALL=C sort) | sha256sum | cut -d" " -f1'
+rm -f "$QE_DIR"/src/*.cu "$QE_DIR"/src/*.cuh "$QE_DIR"/src/*.hpp && rm -rf "${QE_DIR:?}/src/v15"   # engine.cu includes src/v15
+cp "$ENGINE_DIR"/src/*.cu "$ENGINE_DIR"/src/*.cuh "$ENGINE_DIR"/src/*.hpp "$QE_DIR/src/" && cp -r "$ENGINE_DIR/src/v15" "$QE_DIR/src/" || die "cannot copy the sources"
+W "rm -f '$WORKER_QE_DIR'/src/*.cu '$WORKER_QE_DIR'/src/*.cuh '$WORKER_QE_DIR'/src/*.hpp; rm -rf '$WORKER_QE_DIR/src/v15'" \
+  && scp -rq -o BatchMode=yes "$QE_DIR"/src/* "$WORKER_SSH:$WORKER_QE_DIR/src/" || die "cannot copy the sources to the worker"
 # data files read by the engine next to its binary (data/mtp_hot64.txt: the MTP draft head's hot vocabulary)
 mkdir -p "$QE_DIR/data" && cp "$ENGINE_DIR"/data/*.txt "$QE_DIR/data/" || die "cannot copy the data files"
 W "mkdir -p '$WORKER_QE_DIR/data'" && scp -q -o BatchMode=yes "$QE_DIR"/data/*.txt "$WORKER_SSH:$WORKER_QE_DIR/data/" || die "cannot copy the data files to the worker"
@@ -167,20 +170,23 @@ hs=$(D=$QE_DIR bash -c "$SRC_SUM"); ws=$(W "D='$WORKER_QE_DIR' bash -s" <<<"$SRC
 
 # QE_BUILD_ID: hash of the sources, compiled in. The ranks compare it at start-up (src/handshake.cuh); without
 # it the binary carries its compilation time, which differs between two builds of the same sources.
-BUILD="cd src && nice -n 19 \"\$NVCC\" $NVCC_FLAGS '-DQE_BUILD_ID=\"src-${hs:0:16}\"' -I../nccl -L../nccl -lnccl -libverbs -o ../qengine.new engine.cu > ../log/build.log 2>&1 && mv -f ../qengine.new ../qengine || { tail -20 ../log/build.log; exit 1; }"
+BUILD="cd src && nice -n 19 \"\$NVCC\" $NVCC_FLAGS '-DQE_BUILD_ID=\"src-${hs:0:16}\"' -I../nccl -L../nccl -lnccl -libverbs -o ../exacta.new engine.cu > ../log/build.log 2>&1 && mv -f ../exacta.new ../exacta || { tail -20 ../log/build.log; exit 1; }"
 t=$SECONDS
 ( cd "$QE_DIR" && NVCC=$NVCC bash -c "$BUILD" ) || die "build failed on the head (log: $QE_DIR/log/build.log)"
 ok "head built in $((SECONDS - t)) s"
 if [ "$MODE" = copy ]; then
-  scp -q -o BatchMode=yes "$QE_DIR/qengine" "$WORKER_SSH:$WORKER_QE_DIR/qengine.new" \
-    && W "chmod +x '$WORKER_QE_DIR/qengine.new' && mv -f '$WORKER_QE_DIR/qengine.new' '$WORKER_QE_DIR/qengine'" || die "cannot copy the binary to the worker"
+  scp -q -o BatchMode=yes "$QE_DIR/exacta" "$WORKER_SSH:$WORKER_QE_DIR/exacta.new" \
+    && W "chmod +x '$WORKER_QE_DIR/exacta.new' && mv -f '$WORKER_QE_DIR/exacta.new' '$WORKER_QE_DIR/exacta'" || die "cannot copy the binary to the worker"
   ok "head binary copied to the worker"
 else
   t=$SECONDS
   W "cd '$WORKER_QE_DIR' && NVCC='$NVCC' bash -s" <<<"$BUILD" || die "build failed on the worker"
   ok "worker built in $((SECONDS - t)) s"
 fi
-hb=$(sha_of "$QE_DIR/qengine"); wb=$(W "sha256sum '$WORKER_QE_DIR/qengine' | cut -d' ' -f1")
+cp "$ENGINE_DIR/deploy/env.sh" "$QE_DIR/env.sh" && \
+  scp -q -o BatchMode=yes "$QE_DIR/env.sh" "$WORKER_SSH:$WORKER_QE_DIR/env.sh" || die "cannot install the launcher"
+ln -sfn exacta "$QE_DIR/qengine" && W "ln -sfn exacta '$WORKER_QE_DIR/qengine'" || die "cannot link qengine"
+hb=$(sha_of "$QE_DIR/exacta"); wb=$(W "sha256sum '$WORKER_QE_DIR/exacta' | cut -d' ' -f1")
 if [ "$hb" = "$wb" ]; then
   ok "same binary on both nodes (sha256 $hb)"
 else
@@ -190,8 +196,8 @@ else
   echo "        install.sh without --build-both to give the worker the head's binary. start.sh refuses two different binaries."
 fi
 
-commit=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)
-dirty=$(git -C "$REPO_DIR" status --porcelain -- src 2>/dev/null | grep -q . && echo yes || echo no)
+commit=$(git -C "$ENGINE_DIR" rev-parse HEAD 2>/dev/null || echo unknown)
+if s=$(git -C "$ENGINE_DIR" status --porcelain -- src 2>/dev/null); then dirty=$([ -n "$s" ] && echo yes || echo no); else dirty=unknown; fi
 {
   echo "commit=$commit"
   echo "sources_modified=$dirty"
@@ -215,7 +221,7 @@ fi
 echo
 if [ "$fail" = 0 ]; then
   echo "Installed. Next:"
-  echo "  $PKG_DIR/start.sh        # about 3 minutes (load + warm-up) until GET /health answers"
+  echo "  $PKG_DIR/start.sh        # about 4-5 minutes (load + warm-up) until GET /health answers"
   echo "  python3 $ENGINE_DIR/tests/reference_test.py --url http://127.0.0.1:$API_PORT --model $SERVED_NAME"
 else
   echo "Fix the FAIL lines above, then run install.sh again."

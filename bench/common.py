@@ -13,7 +13,10 @@ import urllib.request
 BENCH_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE_DIR = os.path.dirname(BENCH_DIR)
 REPO_DIR = ENGINE_DIR
-DEFAULT_CONF = os.path.join(ENGINE_DIR, "package", "qengine.conf")
+DEFAULT_CONF = os.path.join(ENGINE_DIR, "package", "exacta.conf")
+_legacy = os.path.join(ENGINE_DIR, "package", "qengine.conf")
+if not os.path.exists(DEFAULT_CONF) and os.path.isfile(_legacy):
+    DEFAULT_CONF = _legacy
 
 
 def headers(key=None):
@@ -163,7 +166,7 @@ def filler(n_chars, salt=0):
 
 
 def load_conf(path=None):
-    """KEY=value lines of package/qengine.conf (the same file the shell scripts source). {} if absent."""
+    """KEY=value lines of package/exacta.conf (the same file the shell scripts source). {} if absent."""
     path = path or DEFAULT_CONF
     conf = {}
     if not os.path.isfile(path):
@@ -235,7 +238,7 @@ def describe_node(ssh=None, ifname=None, qe_dir=None, draft=None):
         d["link_mtu"] = sh("cat /sys/class/net/%s/mtu" % shlex.quote(ifname), ssh)
     if qe_dir:
         q = shlex.quote(qe_dir)
-        d["binary_sha256"] = sh("sha256sum %s/qengine | cut -d' ' -f1" % q, ssh)
+        d["binary_sha256"] = sh("sha256sum %s/exacta | cut -d' ' -f1" % q, ssh)
         d["nccl_sha256"] = sh("sha256sum %s/nccl/libnccl.so.2 | cut -d' ' -f1" % q, ssh)
         info = sh("cat %s/BUILD_INFO" % q, ssh)
         if info:

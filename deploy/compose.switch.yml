@@ -1,0 +1,20 @@
+# The address that clients use when several models share the machines (spec/switch.md). On the head, beside one project of compose.yml per model:
+#   docker compose -p switch --env-file switch.env -f compose.switch.yml up -d
+# switch.env: QE_IMAGE, QE_SWITCH_CONF (switch.json.example), QE_HOST, QE_PORT, QE_API_KEY (the key of the services).
+services:
+  switch:
+    image: ${QE_IMAGE:-exacta:latest}
+    container_name: exacta-switch
+    network_mode: host
+    restart: unless-stopped
+    entrypoint: ["python3", "/opt/exacta/exacta_switch.py", "/switch.json"]
+    volumes: ["${QE_SWITCH_CONF:?set QE_SWITCH_CONF}:/switch.json:ro"]
+    environment:
+      QE_HOST: ${QE_HOST:-127.0.0.1}
+      QE_PORT: ${QE_PORT:-8000}
+      QE_API_KEY: ${QE_API_KEY:-}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://$${QE_HOST}:$${QE_PORT}/health"]
+      interval: 30s
+      timeout: 5s
+    logging: { driver: json-file, options: { max-size: "50m", max-file: "5" } }

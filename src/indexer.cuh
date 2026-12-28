@@ -78,6 +78,51 @@ __global__ void k_idx_score(const bf16* __restrict__ q, const bf16* __restrict__
     }
 }
 
+// Lane zero of warp_sum: after XOR D only lanes [0,D) feed the next stage.
+// One thread owns all 32 partials, so no shuffle crosses group boundaries.
+template<int D>
+__device__ __forceinline__ float idx2_sum(float (&a)[32]) {
+#pragma unroll
+    for (int j = 0; j < D; ++j) a[j] = __fadd_rn(a[j], a[j+D]);
+    if constexpr (D > 1) return idx2_sum<D/2>(a);
+    else return a[0];
+}
+
+constexpr int IDX2_ROWS = 16;
+struct alignas(16) Idx2Vec { bf16 v[8]; };
+
+// CTA (8, IDX2_ROWS): one thread per (query, visible group), including packed slots.
+__global__ void k_idx_score2(const bf16* __restrict__ q, const bf16* __restrict__ kc,
+        const int* pos, float* __restrict__ score, int maxV, const int* slot, int n) {
+    pdl_enter();
+    const int t = blockIdx.y * IDX2_ROWS + threadIdx.y;
+    if (t >= n) return;
+    const int np = pos[t] + 1, g = blockIdx.x * 8 + threadIdx.x;
+    if (np <= IDX_DENSE_MAX || g >= np / IDX_R) return;
+    const size_t row = size_t(slot ? slot[t] : 0) * maxV + g;
+    const bf16* k = kc + row * IDX_D;
+    float s = 0.f;
+#pragma unroll 1
+    for (int h = 0; h < IDX_HQ; ++h) {
+        const bf16* a = q + (size_t(t) * IDX_HQ + h) * IDX_D;
+        float dot[32] = {};
+#pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d = j + 32*i;
+                const auto x = *reinterpret_cast<const Idx2Vec*>(a + d);
+                const auto y = *reinterpret_cast<const Idx2Vec*>(k + d);
+#pragma unroll
+                for (int b = 0; b < 8; ++b)
+                    dot[j+b] = fmaf(b2f(x.v[b]), b2f(y.v[b]), dot[j+b]);
+            }
+        }
+        s += fmaxf(idx2_sum<16>(dot), 0.f);
+    }
+    score[size_t(t) * maxV + g] = s;
+}
+
 // Top-512 blocks per token (spec 4.4). Scores are >= 0, so their bit patterns order like the values:
 // radix-select the 512th largest key, then keep every block above it and the lowest-numbered blocks
 // equal to it. sel[t][0..512): selected block ids (order irrelevant to the attention result).
@@ -150,6 +195,6 @@ __device__ __forceinline__ int qsa_row(const int* __restrict__ sel, int n, int j
     if (j < IDX_KBLK * IDX_R) return sel[j / IDX_R] * IDX_R + j % IDX_R;
     return (n / IDX_R) * IDX_R + (j - IDX_KBLK * IDX_R);
 }
-__device__ __forceinline__ int qsa_count(int n) {
+__host__ __device__ __forceinline__ int qsa_count(int n) {
     return n <= IDX_DENSE_MAX ? n : IDX_KBLK * IDX_R + n % IDX_R;
 }

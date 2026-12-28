@@ -18,6 +18,10 @@ python3 bin/serve.py start --no-patch --spec none            # stock vLLM, no sp
 python3 bin/serve.py stop
 ```
 
+All of them carry `--disable-flashinfer-autotune` (faster start). The [vLLM page for this model](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
+says to remove it "for the best prefill speed". Measured on 28 December 2026: 0.5 % slower to 3.0 % faster without it, by load ([CHANGELOG.md](../../CHANGELOG.md),
+"Measured against vLLM"). `--drop=--disable-flashinfer-autotune` removes it.
+
 The patches (Apache-2.0, upstream SPDX headers kept, changes described at the top of each file):
 `low_latency_gemm.py` adds skinny-GEMM plans for hidden size 2048 (tuned on GB10); `model.py` and
 `ngram_speculator.py` differ from stock only when `QPERF_EMPTY_SLOTS=1` is set, `mtp_speculator.py` only

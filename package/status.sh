@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# State of the two-node qengine service. Run on the head. Changes nothing.
+# State of the two-node Exacta service. Run on the head. Changes nothing.
 #
 #   status.sh            print the state; exit 0 when the service answers /health, 1 otherwise
 #   status.sh --wait N   poll /health for up to N seconds, quietly (for systemd ExecStartPost)
@@ -38,13 +38,14 @@ else
   echo "worker: cannot reach $WORKER_SSH"
 fi
 
-hb=$(sha_of "$QE_DIR/qengine")
-wb=$(W "sha256sum '$WORKER_QE_DIR/qengine' 2>/dev/null | cut -d' ' -f1" 2>/dev/null)
+"$PKG_DIR/faststart.sh" status | sed 's/^/start:  /'
+hb=$(sha_of "$QE_DIR/exacta")
+wb=$(W "sha256sum '$WORKER_QE_DIR/exacta' 2>/dev/null | cut -d' ' -f1" 2>/dev/null)
 echo "binary: head ${hb:-missing}"
 echo "        worker ${wb:-missing}$([ -n "$hb" ] && [ "$hb" = "$wb" ] && echo ' (same)' || echo ' (DIFFERENT)')"
 [ -f "$QE_DIR/BUILD_INFO" ] && sed 's/^/build:  /' "$QE_DIR/BUILD_INFO"
 
 # Everything that occupies the machines, ours included, so that a foreign engine is visible.
-echo "occupying the machines (processes named qengine, containers matching BUSY_NAME_RE / BUSY_IMAGE_RE):"
+echo "occupying the machines (processes named exacta or qengine, containers matching BUSY_NAME_RE / BUSY_IMAGE_RE):"
 if busy=$(qe_busy); then echo "  nothing"; else echo "$busy" | sed 's/^/  /'; fi
 exit $rc

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Re-measure the published table on a running qengine service and write one results file.
 
-  reproduce.py [--conf ../package/qengine.conf] [--out results.json] [--full]
+  reproduce.py [--conf ../package/exacta.conf] [--out results.json] [--full]
                [--agents-runs N --sandbox-image IMAGE [--pylib DIR]]
                [--fidelity-scores score.txt --fidelity-reference cap_fp32.json]
                [--skip-speed] [--skip-outputs] [--outputs-dir DIR] [--published SET]
@@ -21,7 +21,7 @@ Steps:
   3. outputs: 24 greedy and 24 seeded generations with their token ids, and one digest of each
      (outputs.py); kept in --outputs-dir so that two builds can be compared with `outputs.py diff`;
   4. optional, --agents-runs N: the four-agent build, N times (agents.py; the published row is 5 runs);
-  5. optional, --fidelity-*: the comparison of `qengine score` lines with the FP32 capture
+  5. optional, --fidelity-*: the comparison of `exacta score` lines with the FP32 capture
      (fidelity.py compare). Scoring needs the service stopped, so it is a separate step done before
      or after (bench/README.md); this runner only folds its result into the file.
 The file holds every raw measurement, the published figures (published.json) and what was skipped.
@@ -81,7 +81,7 @@ def agents_runs(n, url, model, image, pylib, worker, key, workdir, log):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--conf", default=common.DEFAULT_CONF, help="site configuration (default: package/qengine.conf)")
+    ap.add_argument("--conf", default=common.DEFAULT_CONF, help="site configuration (default: package/exacta.conf)")
     ap.add_argument("--url", help="base URL of the service (default: from the configuration)")
     ap.add_argument("--model", help="served model name (default: SERVED_NAME of the configuration)")
     ap.add_argument("--key", help="bearer key (default: API_KEY_FILE of the configuration)")

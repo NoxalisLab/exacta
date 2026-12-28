@@ -2,8 +2,8 @@
 """Hot vocabulary of the MTP draft head, step 2 of 2: token frequencies of the corpus of mtp_hot_corpus.py with the
 model's own tokenizer, then the N most frequent ids plus every special/added token, one id per line, sorted.
 
-usage: mtp_hot_list.py CORPUSDIR OUT.txt [MODEL_DIR] [N]   (default N 65536; needs transformers, e.g. in qengine:dev:
-  docker run --rm -v $MODEL:/model:ro -v $PWD:/w -w /w --entrypoint python3 qengine:dev tools/mtp_hot_list.py corpus data/mtp_hot64.txt)
+usage: mtp_hot_list.py CORPUSDIR OUT.txt [MODEL_DIR] [N]   (default N 65536; needs transformers, e.g. in exacta:dev:
+  docker run --rm -v $MODEL:/model:ro -v $PWD:/w -w /w --entrypoint python3 exacta:dev tools/mtp_hot_list.py corpus data/mtp_hot64.txt)
 """
 import json, os, sys, glob, collections
 CORP, OUTF = sys.argv[1], sys.argv[2]

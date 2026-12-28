@@ -2,9 +2,12 @@ __pycache__/
 *.pyc
 *.trace.json.gz
 # filled-in site configuration (may name hosts and key files)
+package/exacta.conf
 package/qengine.conf
+deploy/exacta.env
 deploy/qengine.env
 baselines/vllm/config.env
 # local build outputs
+/exacta
 /qengine
 /.nccl/

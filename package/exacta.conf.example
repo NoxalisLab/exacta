@@ -1,4 +1,4 @@
-# qengine two-node service: site settings. Copy to qengine.conf (same directory) and replace every
+# Exacta two-node service: site settings. Copy to exacta.conf (same directory) and replace every
 # CHANGE_ME. Read by install.sh, start.sh, stop.sh, status.sh and bench/reproduce.py.
 # Format: KEY=value, one per line (the file is sourced by bash), no spaces in values, comments on
 # their own lines. No secrets here.
@@ -55,7 +55,7 @@ NCCL_IMAGE=
 NCCL_WHEEL=nvidia-nccl-cu13==2.31.2
 # Runtime image of the head (Python front only; the binary and NCCL are mounted from QE_DIR).
 # install.sh builds it from package/Dockerfile.runtime when it does not exist.
-QE_IMAGE=qengine:runtime
+QE_IMAGE=exacta:runtime
 
 # ---- service --------------------------------------------------------------------------------------
 # CPU cores both ranks are pinned to. 5-9,15-19 are the Cortex-X925 cores of the GB10.
@@ -68,12 +68,19 @@ SERVED_NAME=qengine
 API_KEY_FILE=
 # Control connection between the ranks (rank 0 listens on HEAD_IP).
 CTRL_PORT=18600
-HEAD_CONTAINER=qengine
+HEAD_CONTAINER=exacta
 # Seconds start.sh waits for GET /health (loading the model and the warm-up take about 4-5 minutes).
 LOAD_TIMEOUT=900
 
 # ---- engine settings (the published configuration) -------------------------------------------------
-SLOTS=4
+# Answers computed together, and tokens (prompt and answer) each may hold. Both reserve memory at start, on each machine, whether
+# used or not: about 14.8 KB per token of context and 0.1 GB per place, so 19 GB here (4 places: 2.3 GB) [calculated]. Measured
+# with these values: 4.7 GB still available under 32 prompts of 28,000 tokens. More requests than places wait.
+# SLOTS=4 is the setting of 0.1.x. With 32 places, 64 conversations give no more tokens per second than 32: half of them wait.
+# MANY AGENTS (more than 32 conversations at once): SLOTS=64 and MAX_CONTEXT=14336, the two together. The price: a conversation may hold
+# 14,336 tokens at most, prompt and answer, instead of 32,768; a longer prompt is refused. Measured: 4.6 GB still available under 64 prompts of
+# 14,256 tokens. Not SLOTS=64 with a longer context: 16,384 left too little memory.
+SLOTS=32
 MAX_CONTEXT=32768
 DRAFTS=4
 BATCH_ROWS=8
@@ -91,11 +98,22 @@ NCCL_NET_CHANNELS=4
 # +21 % (T=0) and +26 % (T=0.6) on requests that copy most of the prompt back (code edits), but 0.5-1.4 %
 # slower on prose, code and quotes, so it is off by default.
 NGRAM=0
+# When the engine tries itself out (QE_WARMUP), with one untimed prompt whose result is thrown away. 1: before it says that it is ready.
+# 2: it says ready first, and tries itself out behind, with two shorter prompts, only while nobody asks; a request that arrives during one
+# waits for its end. 0: never. Its result is never used in an answer. 2 is new: its gain from the checkpoint is not measured yet.
+WARMUP=1
 # Extra engine variables for both ranks, space-separated K=V (see the README for the full list).
+# To read each prompt in its own pass: "QE_COMMON_PASS=0 QE_PASS_POUR=0". Both: QE_COMMON_PASS=0 alone changes nothing.
 EXTRA_ENV=
 
+# ---- fast start (off until you run faststart.sh on; see "Fast start" in the README) ------------------
+# Folder on the head for the image of the weights, one file of about 96 GB. Empty: QE_DIR/weights.
+IMAGE_DIR=
+# faststart.sh refuses to write it if this disk would then be more than this percentage full.
+IMAGE_MAX_USE=85
+
 # ---- what counts as "the machines are busy" --------------------------------------------------------
-# start.sh and install.sh refuse to run while a process named qengine exists on either node, or a
+# start.sh and install.sh refuse to run while a process named exacta or qengine exists on either node, or a
 # running container matches one of these (extended regular expressions on the name and on the image).
-BUSY_NAME_RE='^(qengine|qe-|qwen4-)'
+BUSY_NAME_RE='^(exacta|qengine|qe-|qwen4-)'
 BUSY_IMAGE_RE=vllm

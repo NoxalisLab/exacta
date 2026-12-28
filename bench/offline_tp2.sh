@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the installed qengine binary in one of its offline modes on both nodes (rank 0 here, rank 1 on
+# Run the installed Exacta binary in one of its offline modes on both nodes (rank 0 here, rank 1 on
 # the worker). Run on the head, with the service stopped.
 #
 #   offline_tp2.sh score    TOKENS OUT          teacher-forced scores: OUT gets one line per position,
@@ -17,7 +17,7 @@
 #   generate  the prompt in steps of 8 through the decode kernels, then one token per step
 # The service reads prompts through the prompt path and decodes 1 to 8 rows per sequence and step.
 #
-# Uses package/qengine.conf (QE_CONF overrides). Like start.sh it refuses to run while another engine
+# Uses package/exacta.conf (QE_CONF overrides). Like start.sh it refuses to run while another engine
 # or a vLLM container occupies the machines. No draft head is loaded.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -32,13 +32,14 @@ case "$MODE" in
 esac
 qe_load_config
 [ -f "$TOKENS" ] || die "no token file $TOKENS"
-[ -x "$QE_DIR/qengine" ] || die "no binary at $QE_DIR/qengine: run package/install.sh"
+[ -x "$QE_DIR/exacta" ] || die "no binary at $QE_DIR/exacta: run package/install.sh"
 if ! busy=$(qe_busy); then
   echo "refusing to run: the machines are not free" >&2; echo "$busy" >&2; exit 3
 fi
-hb=$(sha_of "$QE_DIR/qengine")
-wb=$(W "sha256sum '$WORKER_QE_DIR/qengine' 2>/dev/null | cut -d' ' -f1") || die "cannot reach $WORKER_SSH"
+hb=$(sha_of "$QE_DIR/exacta")
+wb=$(W "sha256sum '$WORKER_QE_DIR/exacta' 2>/dev/null | cut -d' ' -f1") || die "cannot reach $WORKER_SSH"
 [ "$hb" = "$wb" ] || die "the binaries differ between the nodes: run package/install.sh"
+qe_same_hot "$EXTRA_ENV ${QE_OFFLINE_ENV:-}" || die "run package/install.sh"
 
 ENVS="NCCL_SOCKET_IFNAME=$IFNAME NCCL_IB_HCA=$IB_HCA NCCL_DEBUG=${NCCL_DEBUG:-WARN} QE_WORLD=2 QE_NCCL_ID=nccl.id"
 ENVS="$ENVS QE_RDMA=$RDMA QE_MOE_WHOLE=$MOE_WHOLE QE_RDMA_DEV=$RDMA_DEV $EXTRA_ENV ${QE_OFFLINE_ENV:-}"
@@ -53,12 +54,12 @@ esac
 # Rank 0 creates the NCCL id file; rank 1 needs a copy of it and of the tokens.
 rm -f "$QE_DIR/nccl.id"
 W "rm -f '$WORKER_QE_DIR/nccl.id'" && scp -q -o BatchMode=yes "$TOKENS" "$WORKER_SSH:$WORKER_QE_DIR/offline.tok" || die "cannot copy the tokens to the worker"
-( cd "$QE_DIR" && eval "exec env LD_LIBRARY_PATH='$QE_DIR/nccl' $ENVS QE_RANK=0 taskset -c $CPUS ./qengine $A0" ) > "$SINK" 2> "$OUT.err0" &
+( cd "$QE_DIR" && eval "exec env -u QE_OFFLINE_ENV -u EXA_OFFLINE_ENV -u QE_CONF -u EXA_CONF LD_LIBRARY_PATH='$QE_DIR/nccl' $ENVS QE_RANK=0 taskset -c $CPUS bash ./env.sh ./exacta $A0" ) > "$SINK" 2> "$OUT.err0" &
 P=$!
 for _ in $(seq 1 300); do [ -f "$QE_DIR/nccl.id" ] && break; sleep 0.1; done
 [ -f "$QE_DIR/nccl.id" ] || { kill "$P" 2>/dev/null; die "rank 0 did not write the NCCL id: see $OUT.err0"; }
 scp -q -o BatchMode=yes "$QE_DIR/nccl.id" "$WORKER_SSH:$WORKER_QE_DIR/nccl.id" || { kill "$P" 2>/dev/null; die "cannot copy nccl.id"; }
-Wn "cd '$WORKER_QE_DIR' || exit 1; mkdir -p log; setsid nohup env LD_LIBRARY_PATH=$WORKER_QE_DIR/nccl $ENVS QE_RANK=1 taskset -c $CPUS ./qengine $A1 > /dev/null 2> log/offline.err1 < /dev/null &" >/dev/null 2>&1
+Wn "cd '$WORKER_QE_DIR' || exit 1; mkdir -p log; setsid nohup env LD_LIBRARY_PATH=$WORKER_QE_DIR/nccl $ENVS QE_RANK=1 taskset -c $CPUS bash ./env.sh ./exacta $A1 > /dev/null 2> log/offline.err1 < /dev/null &" >/dev/null 2>&1
 ( sleep "${OFFLINE_TIMEOUT:-3600}"; kill "$P" 2>/dev/null ) &
 WATCH=$!
 wait "$P"; rc=$?

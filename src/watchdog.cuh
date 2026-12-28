@@ -5,15 +5,19 @@
 // Watchdog thread (two ranks). A rank whose peer has gone must not wait for ever: it exits with an
 // error so that its supervisor restarts it (and the peer's supervisor the peer). It watches
 //   - the RDMA exchange (rx_watch_tick: no answer within QE_RDMA_TIMEOUT_MS, packet mismatch),
+//   - the compact exchange of the balanced experts (xb::tick, same time limit),
 //   - the control connection: the peer's end closed (its process died, even killed) or, through TCP
 //     keep-alive, its node unreachable for about 15 s. QE_PEER_GRACE_MS (default 2000) leaves an
 //     orderly shutdown the time to finish first,
 //   - NCCL's asynchronous error state.
 // ---------------------------------------------------------------------------------------------
+namespace wl { static void drop_partial(); }  // weight_load.cuh
 static void qe_die(const char* fmt, ...) {
     char b[320]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
     fprintf(stderr, "rank %d: FATAL: %s; exiting so that a supervisor restarts both ranks\n", g_rank, b);
+    if (xb::waiting()) fprintf(stderr, "rank %d: the compact exchange of QE_XOWN_BALANCE had not ended; owner tables may differ between ranks\n", g_rank);
     fflush(stderr);
+    wl::drop_partial();
     rx_release();
     _exit(1);
 }
@@ -31,6 +35,7 @@ static void watchdog() {
         usleep(20000);
         if (g_wd_stop.load()) return;
         rx_watch_tick();
+        xb::tick();
         ncclResult_t r = ncclSuccess;
         if (ncclCommGetAsyncError(g_comm, &r) == ncclSuccess && r != ncclSuccess)
             qe_die("NCCL reports an asynchronous error (%s): link down or rank %d gone", ncclGetErrorString(r), 1 - g_rank);
@@ -47,6 +52,7 @@ static void watchdog() {
 }
 static void watchdog_start() {
     if (g_world != 2) return;
+    if (getenv("QE_RDMA_TIMEOUT_MS")) g_rx_timeout_ms = atoi(getenv("QE_RDMA_TIMEOUT_MS"));  // also without the RDMA exchange
     if (g_ctrl >= 0) ctrl_keepalive(g_ctrl);
     std::thread(watchdog).detach();
 }

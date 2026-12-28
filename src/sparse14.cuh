@@ -2,7 +2,7 @@
 // QE_LAZY_AB admission 3 = compact, 4 = compact and compare with old sampler.
 // Only used for a single refined segment. The union index belongs to the last
 // refine call. Reuse across sequences or separate refine calls is invalid.
-// QE_SPARSE_SAMPLE=1 (default on since 14/12/2026, 0 turns it off): solo sampled rows with the lazy head sample from the
+// QE_SPARSE_SAMPLE=1 (default on since 14/12/2026, 0 turns it off; Codex sparse14): solo sampled rows with the lazy head sample from the
 // exact survivors (32 score/id pairs per rank); 2: also run the full sampler and exit on any difference.
 static int sparse_mode = (getenv("QE_SPARSE_SAMPLE") ? atoi(getenv("QE_SPARSE_SAMPLE")) : 1)==2 ? 4 : (getenv("QE_SPARSE_SAMPLE") ? atoi(getenv("QE_SPARSE_SAMPLE")) : 1) ? 3 : 0;
 struct SparseCounts {
@@ -42,6 +42,55 @@ __global__ void sparse32(const float* lg, int width, int base, const SampleParam
         unsigned k=unsigned(carry>>32);
         pairs[64*t+2*lane]=carry ? __uint_as_float((k&0x80000000u) ? k^0x80000000u : ~k) : -INFINITY;
         pairs[64*t+2*lane+1]=float(carry ? int(~unsigned(carry)) : VOCAB+base+lane);
+    }
+}
+// QE_DENSE_SAMPLE (rows with exact full logits, no lazy head; every sampled row 1 <= top_k <= QC): the 32 best local
+// candidates of each row in sparse32's total order (key rb(logit) * inv_t, then lowest token id) over the whole local
+// vocabulary, then the same exchange (r x 64 floats) and sparse_pick. The global top_k candidates are among the union
+// of the two ranks' local 32 best in that order. 1 = on, 2 = on and k_sample compared on every step (exit on a difference).
+static const int g_dense_sample = getenv("QE_DENSE_SAMPLE") ? atoi(getenv("QE_DENSE_SAMPLE")) : 1;  // default 1 since 16/12/2026 (sat9: GPU selection 3.35 -> 1.20 ms at 52 rows)
+constexpr int DENSE_CH = 16;  // chunks per row (blocks), then one merge block per row
+static SparseKey* dense_keys = nullptr;
+__device__ __forceinline__ SparseKey dense_key(const float* lg, int i, float inv, int base) {
+    return (SparseKey(fkey(rb(lg[i]) * inv)) << 32) | unsigned(~(base + i));
+}
+__global__ void dense32_part(const float* lg, int width, int base, const SampleParams* params, SparseKey* keys_out) {
+    using Sort = cub::BlockRadixSort<SparseKey,256,4>;
+    __shared__ typename Sort::TempStorage storage;
+    const int t = blockIdx.y, c = blockIdx.x, lane = threadIdx.x;
+    if (params[t].temperature <= 0.f) return;
+    const float inv = 1.f / params[t].temperature;
+    const int csz = (width + DENSE_CH - 1) / DENSE_CH, i0 = c * csz, i1 = min(width, i0 + csz);
+    lg += (size_t)t * width;
+    SparseKey carry = 0;
+    for (int start = i0; start < i1; start += 992) {   // 32 retained + 992 new keys per sort, as sparse32
+        SparseKey keys[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int p = j * 256 + lane - 32, i = start + p;
+            keys[j] = p < 0 ? carry : (i < i1 ? dense_key(lg, i, inv, base) : 0);
+        }
+        Sort(storage).SortDescendingBlockedToStriped(keys);
+        carry = keys[0];
+        __syncthreads();
+    }
+    if (lane < 32) keys_out[((size_t)t * DENSE_CH + c) * 32 + lane] = carry;
+}
+__global__ void dense32_merge(const SparseKey* keys_in, const SampleParams* params, int base, float* pairs) {
+    static_assert(QC == 32 && DENSE_CH * 32 <= 1024);
+    using Sort = cub::BlockRadixSort<SparseKey,256,4>;
+    __shared__ typename Sort::TempStorage storage;
+    const int t = blockIdx.x, lane = threadIdx.x;
+    if (params[t].temperature <= 0.f) return;
+    SparseKey keys[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) { const int p = j * 256 + lane; keys[j] = p < DENSE_CH * 32 ? keys_in[(size_t)t * DENSE_CH * 32 + p] : 0; }
+    Sort(storage).SortDescendingBlockedToStriped(keys);
+    const SparseKey k0 = keys[0];
+    if (lane < 32) {   // sparse32's output format
+        const unsigned k = unsigned(k0 >> 32);
+        pairs[64 * t + 2 * lane] = k0 ? __uint_as_float((k & 0x80000000u) ? k ^ 0x80000000u : ~k) : -INFINITY;
+        pairs[64 * t + 2 * lane + 1] = float(k0 ? int(~unsigned(k0)) : VOCAB + base + lane);
     }
 }
 __global__ void sparse_pick(const float* pairs, int T, const SampleParams* params,
