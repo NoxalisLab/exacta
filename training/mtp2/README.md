@@ -7,8 +7,8 @@ card in `hf/mtp2/README.md`); these scripts are the recipe, kept as they were ru
 | Step | Script | What it does |
 |---|---|---|
 | 1 | `prep_prompts.py`, then `prep_prompts2.py` | collect public prompts (UltraChat 200k, OASST2, Magicoder-OSS-Instruct) through the Hugging Face datasets server into `prompts.jsonl` / `prompts2.jsonl` (fixed seeds; round 2 drops prompts of round 1) |
-| 2 | `gen.py URL prompts.jsonl seqs.jsonl THREADS` | the target answers them through a running qengine service (`return_token_ids`), temperature from {0, 0.6, 0.6, 1.0}, top_k 20, top_p 0.95, 15 % with thinking; exact token ids saved |
-| 3 | `bench/offline_tp2.sh dump TOKENS PREFIX` | with the service stopped: prompt + answer ids (cut at 2048 tokens, one `name id id ...` line per sequence) through `qengine dump`, which writes the target's hidden states (`PREFIX.hid`, BF16, 16 KB per position) and top-20 logits (`PREFIX.top`) |
+| 2 | `gen.py URL prompts.jsonl seqs.jsonl THREADS` | the target answers them through a running Exacta service (`return_token_ids`), temperature from {0, 0.6, 0.6, 1.0}, top_k 20, top_p 0.95, 15 % with thinking; exact token ids saved |
+| 3 | `bench/offline_tp2.sh dump TOKENS PREFIX` | with the service stopped: prompt + answer ids (cut at 2048 tokens, one `name id id ...` line per sequence) through `exacta dump`, which writes the target's hidden states (`PREFIX.hid`, BF16, 16 KB per position) and top-20 logits (`PREFIX.top`) |
 | 4 | `mtp_train.py MODEL_DIR PREFIX OUT_DIR --steps 4 --epochs 2` | stage 1 from the checkpoint's head (gives mtp1) |
 | 5 | `mtp_train.py MODEL_DIR d1/d,d2/d OUT_DIR --steps 4 --epochs 1.5 --lr 3e-5 --init mtp1.safetensors` | stage 2 on both data sets (gives mtp2) |
 

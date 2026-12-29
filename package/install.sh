@@ -221,7 +221,7 @@ fi
 echo
 if [ "$fail" = 0 ]; then
   echo "Installed. Next:"
-  echo "  $PKG_DIR/start.sh        # about 4-5 minutes (load + warm-up) until GET /health answers"
+  echo "  $PKG_DIR/start.sh        # about three minutes (load + warm-up) until GET /health answers"
   echo "  python3 $ENGINE_DIR/tests/reference_test.py --url http://127.0.0.1:$API_PORT --model $SERVED_NAME"
 else
   echo "Fix the FAIL lines above, then run install.sh again."

@@ -67,7 +67,7 @@ def ask(s, text, step=1, opened=1, stream=True, n=5000, **more):
     c.close()
     if not stream:
         m = json.loads(d)["choices"][0]
-        return m["message"].get("reasoning_content") or "", m["message"].get("content") or "", m["finish_reason"], json.dumps(m["message"].get("tool_calls") and [x["function"] for x in m["message"]["tool_calls"]]), []
+        return m["message"].get("reasoning_content") or "", m["message"].get("content") or "", m["finish_reason"], json.dumps(m["message"].get("tool_calls") and [x["function"] for x in m["message"]["tool_calls"]]), json.loads(d)["usage"]["completion_tokens"]
     r = a = ""
     fin, calls, seen = None, [], []
     ev = [e[6:] for e in d.split("\n\n") if e]
@@ -152,6 +152,15 @@ def main():
         calls = next(v for k, v in got.items() if k.startswith("tools") and "a </think b" in v[0][3])
         base.check("tool call: whole, with its reason to end", calls[0][:4] == ("I call </th", "Here: ", "tool_calls", calls[1][3]) and '"f"' in calls[0][3] and calls[1][2] == "tool_calls", str(calls))
         base.check("the first token is shown by itself", first == ("H", ""), str(first))
+        # the tokens counted are those whose text lies before the stop string; here one token is one byte, so é is two of them
+        for w, a in (("é", "one "), ("two", "one é "), ("o", "")):
+            said = {n: ask(s, text=END + "one é two", step=n, stream=False, stop=[w]) for n in (1, 2, 3, 6, 1000)}
+            base.check(f"stop string {w}: the tokens before it are counted, no part of it", all(x[1] == a and x[4] == len((END + a).encode()) for x in said.values()), str(said))
+        # stop strings: where they end an answer does not depend on how the engine groups its tokens, those of its end included, nor on their order
+        for w in (["two"], ["three"], ["</think"], ["five"], ["e"], ["five", "four"], ["our five", "ou"], ["five", "x"]):
+            k = dict(text="one two </thi three" + END + "four five", stop=w)
+            said = {n: (ask(s, step=n, **k)[:3], ask(s, step=n, stream=False, **k)[:3], ask(s, step=n, stream=False, **k)[4]) for n in (1, 2, 3, 4, 5, 6, 9, 1000)}
+            base.check(f"stop strings {w}: the same answer and as many tokens however they are grouped", len(set(map(repr, said.values()))) == 1 and said[1][0][2] == said[1][1][2] == "stop" and w[-1] not in "".join(said[1][0][:2]), str(said))
     finally:
         s.close()
     times("times off", "0", False)

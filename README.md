@@ -1,4 +1,6 @@
-# qengine
+# Exacta
+
+Formerly **qengine**: renamed with v0.2.1, same project, same repository.
 
 An inference engine for one model on one kind of machine: **Qwen4-35B-A3B in strict BF16 on two NVIDIA
 DGX Spark (GB10)** joined by their ConnectX-7 port. Written from scratch in C++/CUDA (no PyTorch, no vLLM
@@ -20,17 +22,20 @@ RDMA), and serves an OpenAI-compatible HTTP API.
 - **Reproducible by default.** A sampled request without a seed gets one derived from the request
   (`QE_AUTO_SEED=1`), so the same request gives the same answer; the seed used is returned.
 
-The files, the binary and the container are named `exacta` since v0.2.0; the project, the API and the `QE_*` variables keep their names.
+**What still says `qengine`, on purpose, so that nothing breaks for those who use it:** the model name served by default (`"model": "qengine"`; `"exacta"` works too), the field `"qengine"` of the API and two labels of its answers (`owned_by`, `system_fingerprint`),
+the repository of the draft head on Hugging Face (`noxalis/qengine-mtp2`, which the installer downloads), the variable `QENGINE_NO_GRAPHS`, and what v0.1.x left on a machine: the image `qengine:runtime`, the unit
+`qengine-head`, the file `qengine.conf`. The files, the binary, the container and the image are named `exacta` since v0.2.0, and the `QE_*` variables do not change. Older entries of the changelog, results of
+that time and some comments in the sources keep the old name.
 
-Status: v0.2.0 (first public release v0.1.0 on 14/12/2026). Measured on one pair of machines by the author; not yet reproduced
+Status: v0.2.1 (first public release v0.1.0 on 14/12/2026). Measured on one pair of machines by the author; not yet reproduced
 by a third party. Every figure below carries its conditions.
 
 ## Results against vLLM (28 and 29 December 2026, same machines, one engine at a time)
 
-**As the package installs it, qengine gives more tokens per second than vLLM with 1, 8 and 32 conversations, and fewer with 64. Set to 64 places,
-qengine and vLLM are level with 64 conversations. The first word comes later than with vLLM in every test of it below.** Three rounds in turn on 28 December, same texts, vLLM with 64 places in both settings; the marked rows also use two later sessions of vLLM:
+**As the package installs it, Exacta gives more tokens per second than vLLM with 1, 8 and 32 conversations, and fewer with 64. Set to 64 places,
+Exacta and vLLM are level with 64 conversations. The first word comes later than with vLLM in every test of it below.** Three rounds in turn on 28 December, same texts, vLLM with 64 places in both settings; the marked rows also use two later sessions of vLLM:
 
-- *FP8 caches*: with an NVFP4 copy of the head for its drafts. It holds its caches in fewer bits than qengine, which has nothing below BF16. In the three rounds it
+- *FP8 caches*: with an NVFP4 copy of the head for its drafts. It holds its caches in fewer bits than Exacta, which has nothing below BF16. In the three rounds it
   was faster than the other setting, or level, on every line that has both, except 32 conversations with long answers (0.5 % less).
 - *Equal precision*: the same, with BF16 caches. The drafts of vLLM use an NVFP4 copy of the head; it only proposes: by construction the BF16 head
   checks every token (not measured here).
@@ -46,7 +51,7 @@ Compared with the three rounds alone, six loads of eight change against FP8 cach
 - *3 drafts, with graphs for prompts up to 8,192 tokens*, one run: slower at all eight loads, by 3.4 to 8.0 %, than the better of the setting of the three rounds and (1). By the rule it was not played again.
 - *`--use-replayssm`*: refused by our image of vLLM as long as drafts are on: "GDN ReplaySSM does not support speculative decoding yet". Not tried without drafts.
 - NVFP4 caches, which the page advises first, were not tried: the page asks for another image of vLLM than ours.
-- **qengine was not played again.** In the marked rows the gap joins two sessions: the gap of the three rounds, corrected by the gap between the two settings of vLLM. So it is not exactly
+- **Exacta was not played again.** In the marked rows the gap joins two sessions: the gap of the three rounds, corrected by the gap between the two settings of vLLM. So it is not exactly
   the ratio of the two numbers shown: they are up to 1.5 points apart. The setting of the three rounds, played again, gave what it had given (inside their range, widened by 1 %).
 - (3) *Equal precision*, measured again in the morning of 29 December without the option, two runs, with 1 and 8 conversations too. At the five loads that the three rounds have too, vLLM is better than it was there, and the new number takes the place of the old one. The two columns of vLLM come from different sessions: they are not to be compared with each other.
 - (4) **With 64 places and 64 conversations we write level, not ahead**, though the rule says ahead by 2.6 %, against the setting of the three rounds. Against drafts drawn at random it is 1.8 % more
@@ -54,7 +59,7 @@ Compared with the three rounds alone, six loads of eight change against FP8 cach
 
 As installed, 32 places of 32,768 tokens:
 
-| Load | qengine, 32 places | vLLM, FP8 caches | vLLM, equal precision | qengine against FP8 caches | at equal precision |
+| Load | Exacta, 32 places | vLLM, FP8 caches | vLLM, equal precision | Exacta against FP8 caches | at equal precision |
 |---|---|---|---|---|---|
 | 1 conversation, tokens/s | 113.8 | 74.3 (2) | 74.5 (3) | **ahead**, 52.7 % more | **ahead**, 52.4 % more |
 | 1 conversation, first word | 0.166 s | 0.141 s (1) | 0.140 s (3) | **behind**, the wait is 19 % longer | **behind**, the wait is 18 % longer |
@@ -69,7 +74,7 @@ As installed, 32 places of 32,768 tokens:
 
 With 64 conversations, 32 of them wait for a place. Set to 64 places of 14,336 tokens:
 
-| Load | qengine, 64 places | vLLM, FP8 caches | vLLM, equal precision | qengine against FP8 caches | at equal precision |
+| Load | Exacta, 64 places | vLLM, FP8 caches | vLLM, equal precision | Exacta against FP8 caches | at equal precision |
 |---|---|---|---|---|---|
 | 32 conversations, long answers, tokens/s in all | 534.3 | 488.4 (2) | 482.5 (3) | **ahead**, 9.6 % more | **ahead**, 11.4 % more |
 | 64 conversations, long answers, tokens/s in all | 673.7 | 656.8 | 659.7 (3) | level (4), 2.6 % more | level (4), 2.3 % more |
@@ -99,7 +104,7 @@ measured without it.
 
 **Single stream, decode tokens/s** (median of 3 runs, [min-max]):
 
-| Case | qengine | vLLM tuned (FP8 KV) | vLLM, BF16 KV | qengine / vLLM tuned |
+| Case | Exacta | vLLM tuned (FP8 KV) | vLLM, BF16 KV | Exacta / vLLM tuned |
 |---|---|---|---|---|
 | Code, T=0, 1000 tokens | 130.8 [130.1-131.3] | 83.5 [83.2-83.6] | 80.9 | 1.57x |
 | Code, T=0.6, 1000 tokens | 123.8 [116.2-129.3] | 81.5 [80.2-81.6] | 80.3 | 1.52x |
@@ -112,7 +117,7 @@ Across the 12 single-stream cases (3 kinds of text, 500 and 1000 tokens, T=0 and
 **Concurrency** (16 distinct prompts, 400 tokens, total tokens/s): 1.50x at 1 request, 1.38x at 2,
 1.20-1.21x at 4 (177 against 146 tok/s at T=0), 1.21-1.23x at 8 (both engines serve 4 at a time).
 
-**Reproducibility.** With fixed seeds, qengine reproduced three multi-agent coding projects identically
+**Reproducibility.** With fixed seeds, Exacta reproduced three multi-agent coding projects identically
 (every answer byte for byte, 3 pairs of runs out of 3). vLLM did not reproduce its outputs with the same
 seeds once several requests ran together (0 identical answers out of 32).
 
@@ -126,27 +131,18 @@ against 144.1 s, **MCP Forge: vLLM faster**, 104.3 s against 119.9 s.
 - **We do not claim to have found the best setting of vLLM.** NVFP4 caches, which its page advises first, were not tried: our
   leads in tokens per second may be smaller, and our delay on the first word larger, than written here.
 - **64 conversations as installed: slower than vLLM.** The package has 32 places; the other requests wait. With `SLOTS=64` and `MAX_CONTEXT=14336`
-  qengine and vLLM are level in tokens per second, for conversations of 14,336 tokens at most; the first word still comes later.
+  Exacta and vLLM are level in tokens per second, for conversations of 14,336 tokens at most; the first word still comes later.
 - **One conversation alone is about 1.9 % slower than with v0.1.4** when measured, about 0.9 % with the last setting [calculated]. The first word comes about
   14 ms later [calculated], and a prompt sent again word for word starts after 0.18 to 0.30 s instead of 0.06 s.
 - **Memory.** 32 places leave 4.7 to 4.9 GB available on the fuller machine at the worst moment, in two tests (32 prompts of 28,000 tokens). Nothing else may run on
   the machines. `SLOTS=4` gives the old number of places back.
-- **One freeze that the service does not get out of by itself.** It needs three things together: the engine freezes without exiting (a GPU call that never returns, for
-  example), no answer is in progress, and the next request does not fit in the pipe between the HTTP front and the engine (64 KiB: a prompt of about 14,000 tokens, on
-  our texts). The automatic restart after 10 minutes (`QE_STALL_SECONDS`) then never comes: `/health` still says `ok` and later requests wait behind that one. Restart by
-  hand: `package/stop.sh`, then `package/start.sh`. Found on 29 December 2026 by reading the code, shortly before this release, and reproduced with a stand-in for the
-  engine; v0.1.x has it too. No word of an answer is concerned.
-- **A stop string can be missed at the very end of an answer.** The engine gives several tokens at a time. If a string of `stop` comes in the same group as the end of
-  the answer, it stays in the text, with what follows it, and its tokens are counted; if two of them come in the same group, the first of the list wins, not the first of
-  the text. Until the next version, cut the text at the string yourself. Requests without `stop` are not concerned. Found on 29 December 2026, after this release;
-  v0.1.x has it too.
 - **Cold start.** Count about three minutes from the checkpoint. With v0.2.0 and its last candidates, the starts on our machines took from 120 s (64 places of 16,384
   tokens) to 206 s (32 places of 32,768 tokens, the settings of the package). With the optional image of the weights: 20 to 34 s ("Fast start").
-- **Power** (v0.1.0). At comparable GPU utilisation (88-92 %), qengine draws ~55 W per GB10 against ~34 W for vLLM (nvidia-smi averages): it gets its
+- **Power** (v0.1.0). At comparable GPU utilisation (88-92 %), Exacta draws ~55 W per GB10 against ~34 W for vLLM (nvidia-smi averages): it gets its
   speed by keeping the GPU busier.
 - **Scope.** 32 sequences at a time as installed (the sources allow 64), 32768 tokens of context per sequence as configured (the model allows more; nothing
   above 32768 was measured), text only, GB10 (`sm_121a`) only, exactly two machines. The single-node mode (`QE_WORLD=1`) exists but is not packaged or tested.
-- Conversations that grow were compared with qengine itself, not with vLLM. Quality on long contexts is not measured.
+- Conversations that grow were compared with Exacta itself, not with vLLM. Quality on long contexts is not measured.
 
 ## Requirements
 
@@ -158,7 +154,7 @@ against 144.1 s, **MCP Forge: vLLM faster**, 104.3 s against 119.9 s.
 | CUDA | CUDA toolkit 13.0 (`nvcc` V13.0.88 tested; it must accept `-arch=sm_121a`) on both nodes |
 | Packages | both nodes: `libibverbs-dev`, `g++`, `rsync`, `python3-venv`, `taskset` (util-linux), `pgrep` (procps), `ip` (iproute2). Head also: `python3-pip`, `git`, `curl`, `ssh` and `scp` (openssh-client), `ping` (iputils-ping), Docker with the NVIDIA runtime and the buildx plugin. Worker also: an SSH server. Only for [`deploy/`](deploy): `make`, the Docker Compose plugin |
 | Access | key-based SSH from the head to the worker (`ssh -o BatchMode=yes` must work) |
-| Disk | about 114 GB (106 GiB) per node for the checkpoint, 2 GB for the draft head and the build |
+| Disk | about 114 GB (106 GiB) per node for the checkpoint, 2 GB for the draft head and the build; `install.sh` wants 120 GiB (129 GB) free before it downloads the checkpoint (`MODEL_MIN_FREE_GB`) |
 | Network | Hugging Face (checkpoint and draft head) and PyPI (NCCL wheel, `huggingface_hub`), unless you provide the files; `nvcr.io`, the Ubuntu archive and PyPI for the runtime image |
 
 ## Quickstart
@@ -166,19 +162,22 @@ against 144.1 s, **MCP Forge: vLLM faster**, 104.3 s against 119.9 s.
 On the head node:
 
 ```bash
-git clone https://github.com/NoxalisLab/qengine && cd qengine
+git clone https://github.com/NoxalisLab/exacta && cd exacta
 cp package/exacta.conf.example package/exacta.conf && $EDITOR package/exacta.conf   # replace every CHANGE_ME
 package/install.sh       # checks, model + mtp2 download and verification, copy to the worker, build on both nodes
 package/start.sh         # starts both ranks; returns when GET /health answers (about 3 minutes: load + warm-up)
 python3 tests/reference_test.py --url http://127.0.0.1:8010   # 24 greedy + 24 seeded outputs vs references
 ```
 
+`QE_DIR` must be another folder than this checkout: `install.sh` empties `QE_DIR/src` before it copies the sources there.
+
 What `install.sh` does, in order (each step prints `ok` / `FAIL` / `note` lines and can be re-run):
 
 1. `package/fetch.sh`: if `MODEL_DIR` already holds the checkpoint, it is used as is (**already have the
    model? point `MODEL_DIR` at it: nothing is downloaded**); otherwise `Qwen/Qwen4-35B-A3B` is downloaded
-   into it (about 106 GiB, resumable). Every file's sha256 is checked against Hugging Face's published
-   hashes and recorded in `MODEL_DIR/SHA256SUMS`; the x12 packing is checked lossless on the real weights
+   into it (about 106 GiB, resumable). Every file is compared with `MODEL_DIR/SHA256SUMS` if that list is
+   there (an earlier run wrote it), else with the hashes that Hugging Face publishes (a small file without one is only
+   counted), then recorded in it; the x12 packing is checked lossless on the real weights
    (`tools/verify_model.py x12`, `X12_CHECK=quick|full|off`); the checkpoint is copied to the worker with
    rsync if its copy is missing or differs, and the worker's copy is verified against the same sums (if both
    machines read one shared folder, over NFS for instance, `fetch.sh` sees it and copies nothing); the
@@ -198,11 +197,22 @@ What `install.sh` does, in order (each step prints `ok` / `FAIL` / `note` lines 
 
 `install.sh --check` runs only the checks and changes nothing. `install.sh --no-fetch` skips step 1.
 
+## Upgrading from v0.2.0
+
+The engine and its settings are the same: only the HTTP front changes (`server/exacta_server.py`). The answers are the same too, but for requests with `stop`: a string that v0.2.0 could leave in the text is
+now always found, so such an answer ends before it, with fewer tokens counted and fewer `token_ids`. Stop the service (`package/stop.sh`, or `sudo systemctl stop exacta-head`),
+bring the same folder to v0.2.1 and start it again with the same `package/exacta.conf`. Nothing is built again, so `package/status.sh` goes on showing the commit
+that the engine was built from. In another folder: copy that file, and with systemd install the unit again, it holds the path. If you run the image of the [`Dockerfile`](Dockerfile) instead of the package, build it again: the front is copied
+into it. To go back, the same way with v0.2.0.
+
+The repository has a new address, <https://github.com/NoxalisLab/exacta>. GitHub sends the old one there, so `git fetch` goes on working in the checkout that you have; to write the new one:
+`git remote set-url origin https://github.com/NoxalisLab/exacta.git`. Do not rename the folder of a checkout in use for that: the systemd unit holds its path.
+
 ## Upgrading from v0.1.x
 
 1. **Stop the service with the scripts it was started with, before you change the checkout:** `sudo systemctl disable --now qengine-head` if you use the
    unit, else `package/stop.sh`. The `stop.sh` of v0.2.0 leaves alone a container that an earlier version started.
-2. Get v0.2.0 and **make a new `package/exacta.conf` from `package/exacta.conf.example`**, with your addresses, devices, paths and `QE_DIR` from `qengine.conf`.
+2. Get v0.2.1 and **make a new `package/exacta.conf` from `package/exacta.conf.example`**, with your addresses, devices, paths and `QE_DIR` from `qengine.conf`.
    Do not go on with the old file: it keeps 4 places, and `QE_IMAGE=qengine:runtime` names the old runtime image, which holds the front of v0.1.4.
 3. `package/install.sh`, then `package/start.sh`. The checkpoint and the draft head are used again, nothing heavy is downloaded.
 4. With systemd, install the new unit `exacta-head` ("Production").
@@ -277,6 +287,7 @@ page). A variable that you set wins; `QE_DEFAULTS=0` takes none of them; none ch
 | `QE_BURST_MS`, `QE_BURST_QUIET_MS` | 50, 10 | an idle engine waits up to 50 ms for the other requests of a burst, and stops 10 ms after the last one; `QE_BURST_MS=0`: no wait |
 | `QE_SERIES_MAX` | 2 | a step of the running answers after two passes of prompts, so that they do not freeze behind long questions; 0: the order of before |
 | `QE_PREFIX_LEN` | 14336 | longest kept state of a conversation, in tokens; 8192: the length of before |
+| `QE_COMMON_START` | 0 | 1024: when a second agent comes with the same instructions and tools, the engine keeps them (it reads them one more time for that, if that agent's own prompt does not leave them), and those that follow start from there. And a conversation too long to leave a state (15,361 tokens and more) is no longer read whole at every turn (HTTP front; same answers). A beginning is shared when more than that many tokens are the same. With the package: `EXTRA_ENV=QE_COMMON_START=1024` |
 | `QE_PROMPT_CACHE` | 0 | 32: whole prompts sent again word for word start in 0.06 s, for 4 GB per machine |
 | `QE_WARMUP` | 1 (package: `WARMUP`) | warm-up before READY (the ranks wait for each other, then one untimed prompt of about 3 s; removes the cold-start stall of the first requests); 0 disables |
 | `QE_STEP_AHEAD` | 1 | rank 0 sends the next step's control line during the current step |
@@ -329,7 +340,7 @@ string without one).
 | Parameter | Status |
 |---|---|
 | `messages`, `prompt`, `model`, `stream`, `stream_options.include_usage` | supported |
-| `max_tokens`, `max_completion_tokens`, `stop` | supported; `stop` with one known defect ("Honest limits") |
+| `max_tokens`, `max_completion_tokens`, `stop` | supported |
 | `temperature`, `top_p`, `top_k`, `seed` | supported; defaults from the checkpoint's `generation_config.json`; `top_k` capped at 1024; `top_p` without `top_k` considers the 1024 most likely tokens |
 | `tools` (tool calls parsed with the checkpoint's own parser), `chat_template_kwargs` (passed to the chat template, e.g. `enable_thinking`), `reasoning_content` in replies | supported |
 | `"qengine": {"drafts": K}` | extension: drafts per step for this request (1-7) |
@@ -341,7 +352,8 @@ string without one).
 
 Beyond `QE_MAX_QUEUE` waiting requests the front answers 503. An answer cut because the server stops or its
 engine ends is never returned as a finished one: 503 if nothing was sent, otherwise a last `error` event in
-the stream, without `finish_reason` or `[DONE]`.
+the stream, without `finish_reason` or `[DONE]`. When the engine is frozen and the front has to end it (`QE_STALL_SECONDS`), the
+connections close without that event.
 
 ## Exactness and reproducibility
 
@@ -359,7 +371,7 @@ differently).
   outputs follow the model's distribution exactly, and a seed fixes the output whatever the load and the
   draft schedule. `QE_AUTO_SEED=1` gives seedless requests a seed derived from their content.
 - **Against other implementations:** teacher-forced on 8 texts (1698 positions) against the Hugging Face
-  implementation in FP32, qengine agrees on the first token at 96.11 %, Hugging Face BF16 at 96.35 %,
+  implementation in FP32, Exacta agrees on the first token at 96.11 %, Hugging Face BF16 at 96.35 %,
   vLLM BF16 cache at 95.76 %, vLLM FP8 cache at 95.52 %: all BF16 computations sit at the same distance
   from FP32 ([`results/2026-12-13-fidelity-fp32.json`](results/2026-12-13-fidelity-fp32.json)).
 
@@ -376,6 +388,7 @@ python3 tests/reference_test.py --url http://127.0.0.1:8010              # shipp
 python3 tests/api_test.py http://127.0.0.1:8010                           # API behaviour, refusals, streaming
 python3 tests/server_stop_test.py                                         # cut answers; needs no engine, no GPU
 python3 tests/server_words_test.py                                        # streamed reasoning; needs no engine, no GPU
+python3 tests/server_start_test.py                                        # shared instructions kept for the next agents; needs no engine, no GPU
 python3 tests/exactness_test.py run --url http://127.0.0.1:8010 --model qengine --out exactness.json   # 214 prompts, drafts and concurrency
 python3 tests/seeded_test.py --url http://127.0.0.1:8010 --model qengine --out seeded.json             # seeds under load
 ```
@@ -425,7 +438,7 @@ comparison are in [`results/2026-12-14-bench/scripts/`](results/2026-12-14-bench
 | `package/` | configuration template, `install.sh`, `fetch.sh`, `start.sh`, `stop.sh`, `status.sh`, `faststart.sh`, runtime image, systemd unit |
 | `tools/` | `verify_model.py` (checkpoint sha256 verification and x12 losslessness check), `mtp_hot_corpus.py` and `mtp_hot_list.py` (how `data/mtp_hot64.txt` was built) |
 | `data/` | `mtp_hot64.txt`: the draft head's hot vocabulary, one token id per line |
-| `tests/` | `reference_test.py` and its references, `api_test.py`, `server_stop_test.py` and `server_words_test.py` (cut answers, streamed reasoning; no GPU, no model, Linux), `exactness_test.py`, `seeded_test.py`, `sampler_test.py`, `test_sparse.cu` |
+| `tests/` | `reference_test.py` and its references, `api_test.py`, `server_stop_test.py`, `server_words_test.py` and `server_start_test.py` (cut answers, streamed reasoning, shared instructions; no GPU, no model, Linux), `exactness_test.py`, `seeded_test.py`, `sampler_test.py`, `test_sparse.cu` |
 | `bench/` | speed benchmark, four-agent build, output captures, fidelity pipeline, distribution tests |
 | `results/` | the 14/12 benchmark (raw data, summaries, scripts) and the 13/12 fidelity measurement |
 | `baselines/vllm/` | how the vLLM baseline was launched (launcher, configuration template, patches) |

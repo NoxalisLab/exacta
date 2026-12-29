@@ -69,7 +69,7 @@ API_KEY_FILE=
 # Control connection between the ranks (rank 0 listens on HEAD_IP).
 CTRL_PORT=18600
 HEAD_CONTAINER=exacta
-# Seconds start.sh waits for GET /health (loading the model and the warm-up take about 4-5 minutes).
+# Seconds start.sh waits for GET /health (loading the model and the warm-up take about three minutes).
 LOAD_TIMEOUT=900
 
 # ---- engine settings (the published configuration) -------------------------------------------------

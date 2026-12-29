@@ -92,7 +92,7 @@ if [ "$FOREGROUND" = 1 ]; then
 fi
 
 docker run -d "${args[@]}" "$QE_IMAGE" server >/dev/null 8>&- || { "$PKG_DIR/stop.sh" >/dev/null 2>&1; die "docker run failed"; }
-echo "head:   container $HEAD_CONTAINER started, loading the model and warming up (about 4-5 minutes)"
+echo "head:   container $HEAD_CONTAINER started, loading the model and warming up (about three minutes)"
 deadline=$((SECONDS + LOAD_TIMEOUT))
 while [ "$SECONDS" -lt "$deadline" ]; do
   if curl -fsS -m 5 "$HEALTH_URL" >/dev/null 2>&1; then

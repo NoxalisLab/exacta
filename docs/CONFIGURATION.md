@@ -40,14 +40,20 @@ Set by the package:
 
 Other variables of the HTTP front: `QE_MAX_QUEUE` (64; waiting requests before HTTP 503),
 `QE_DEFAULT_MAX_TOKENS` (4096), `QE_STALL_SECONDS` (600; no engine output for this long during a
-request: the front exits so that the supervisor restarts both ranks; one case escapes it, see
-"Honest limits" in the README), `QE_AUTO_SEED` (1: a sampled
+request that is written or waits for its answer: the front exits so that the supervisor restarts both
+ranks), `QE_AUTO_SEED` (1: a sampled
 request without `seed` gets a seed derived from the request, sha256 of the prompt token ids and of the
 effective temperature, top_p, top_k, max_tokens and stop, so the same request gives the same output;
 only the seed is chosen this way, the sampling rule and the distribution are unchanged; 0: a random
 seed; an explicit `seed` always wins; the seed used is returned in `"qengine": {"seed", "seed_source"}`),
 `QE_HTTP_BACKLOG` (256; connections that may wait to be accepted), `QE_GC_FREEZE` (1: Python's full collections leave
 alone what the front loaded at start; 0: as before), `QE_HTTP_TRACE` (0; 1 writes the times of each request, for benches).
+
+`QE_COMMON_START` (0: off; 1024 or more, rounded up to a multiple of 1,024: when a prompt begins like an earlier one for more than that many tokens that no kept state covers, the
+beginning they share is read one more time, as a request of its own for one token (not if the prompt itself leaves the state of it), and all that begin so go on from its state; the length kept is a multiple of 1,024, `QE_PREFIX_LEN` at most. A prompt that is
+longer than that by 1,025 tokens or more leaves no state: the second turn of its conversation asks for the longest one, if that saves it 4,096 tokens and no request waits for a place. The states of beginnings are dropped as the others are, the
+oldest first. It needs the kept states, `QE_PREFIX_CACHE` and `QE_PREFIX_ENTRIES` not 0. After three beginnings in a row that the engine
+no longer had, none is asked for during 600 s. The front logs `common start: N tokens` each time, and `cached_tokens` counts them, also for the prompt that asked).
 
 Every variable can also be written `EXA_*` instead of `QE_*` when it goes through the package or the front; a `QE_*` value that is there wins, even
 empty. The bare binary reads `QE_*` only.

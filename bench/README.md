@@ -13,7 +13,7 @@ stop it, start engine B, measure with **the same script**, the same day.
 | `speed.py` | decode speed, concurrency sweep, time to first token, multi-turn; any OpenAI-compatible endpoint | an endpoint |
 | `agents.py` | four agents build and test a small project | endpoint, Docker for the sandbox |
 | `outputs.py` | 24 greedy / 24 seeded generations with token ids; samples for `dist.py`; `diff` | service, `return_token_ids` |
-| `reread.py` | a reference engine re-reads qengine's greedy tokens; reference samples | a vLLM endpoint |
+| `reread.py` | a reference engine re-reads Exacta's greedy tokens; reference samples | a vLLM endpoint |
 | `dist.py` | sampling-distribution tests on those samples | files only |
 | `fidelity/` | teacher-forced fidelity against an FP32 reference | see below |
 | `offline_tp2.sh` | runs `exacta score`, `dump` or `generate` on both nodes | service stopped |
@@ -40,7 +40,7 @@ figures can be compared; the group below it is the method to quote from now on.
 ## 2. Speed (`speed.py`)
 
 ```bash
-python3 speed.py --url URL --model MODEL --conf ../package/exacta.conf --out qengine.json
+python3 speed.py --url URL --model MODEL --conf ../package/exacta.conf --out exacta.json
 python3 speed.py --url VLLM_URL --model VLLM_MODEL --engine-note "vLLM tuned: baselines/vllm/bin/serve.py start, image …" --out vllm.json
 ```
 
@@ -58,7 +58,7 @@ python3 speed.py --url VLLM_URL --model VLLM_MODEL --engine-note "vLLM tuned: ba
 - `--legacy` adds the 13 December method. Its four-stream figure at temperature 0 uses one prompt for
   all streams and is not valid for independent streams; the output says so.
 
-Record what you compare with. For qengine, `--conf` stores the settings and the hashes of the binary
+Record what you compare with. For Exacta, `--conf` stores the settings and the hashes of the binary
 and of the draft head. For anything else, describe it in `--engine-note`.
 
 ### The vLLM configurations of the published comparison
@@ -82,7 +82,7 @@ separated from noise ([CHANGELOG.md](../CHANGELOG.md), "Measured against vLLM").
 | vLLM stock, BF16 cache | `python3 baselines/vllm/bin/serve.py start --no-patch --spec none --drop=--kv-cache-dtype --drop=--attention-config.indexer_kv_dtype` | the same without the two FP8 flags |
 
 vLLM proposes drafts with the checkpoint's own MTP head (quantised to NVFP4 in the tuned
-configuration); qengine was measured with a retrained head. Not verified here: that the copy of
+configuration); Exacta was measured with a retrained head. Not verified here: that the copy of
 `baselines/vllm/bin/serve.py` and of the patches on the machines that day was exactly the committed one (the
 development tree had uncommitted changes to `baselines/vllm/bin/serve.py` and `baselines/vllm/patches/model.py`).
 
@@ -99,7 +99,7 @@ pytest (or pass a directory holding pytest with `--pylib`). The published runs u
 sandbox with pytest in such a directory.
 
 It is a demonstration, not a speed result: at temperature 0.6 the agents never write the same code
-twice and the wall time follows the number of correction rounds (119 to 678 s over five qengine runs).
+twice and the wall time follows the number of correction rounds (119 to 678 s over five Exacta runs).
 `page/build_page.py` turns recorded runs into a self-contained HTML replay.
 
 ## 4. Exactness of decoding (`../tests/exactness_test.py`, `../tests/seeded_test.py`)
@@ -140,7 +140,7 @@ without rounding of activations? Every engine reads the same tokens (teacher for
 # a. Token file. Needs the checkpoint's tokenizer: run it in the head's runtime image.
 docker run --rm --network none -v MODEL_DIR:/model:ro -v REPO:/work:ro -v $PWD:/out --entrypoint python3 \
     QE_IMAGE /work/bench/fidelity/fidelity.py tokens /model /out/probe.tok
-# b. qengine, service stopped: steps of 8 positions through the decode kernels.
+# b. Exacta, service stopped: steps of 8 positions through the decode kernels.
 ./offline_tp2.sh score probe.tok score.txt
 # c. FP32 reference and the BF16 noise floor, on CPU. Needs PyTorch and a Transformers build that
 #    contains the model: the published run used the Python environment of the vLLM image.
@@ -207,15 +207,15 @@ tested against an exact reference; the tokens produced in speculative steps are 
 logits from another arithmetic path, with a tolerance, because the engine has no mode that writes
 decode-path logits.
 
-## 7. A reference engine re-reads qengine's output (`reread.py`)
+## 7. A reference engine re-reads Exacta's output (`reread.py`)
 
 ```bash
-python3 outputs.py greedy --url URL --model MODEL --out q_greedy.json      # qengine running
-# stop qengine, start vLLM
+python3 outputs.py greedy --url URL --model MODEL --out q_greedy.json      # Exacta running
+# stop Exacta, start vLLM
 python3 reread.py reread --url VLLM_URL --model VLLM_MODEL --greedy q_greedy.json --out reread.json
 ```
 
-Reports, for qengine's tokens and for the reference engine's own greedy tokens, how many are not the
+Reports, for Exacta's tokens and for the reference engine's own greedy tokens, how many are not the
 reference engine's first choice when it re-reads them. The second figure is the floor: an engine
 whose prompt pass and decode pass round differently disagrees with itself.
 

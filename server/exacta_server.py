@@ -35,6 +35,9 @@ Environment:
                     unprivileged maximum). Refused: half the size is tried, and so on; the size in use is logged
   QE_ANNOUNCE_MS    1..100: tell the engine about a request before tokenising it, so that an idle engine waits up
                     to that long for the rest of a burst (off by default; needs an engine that knows it)
+  QE_COMMON_START   N tokens, 1024 or more: when a prompt begins like an earlier one for more than N tokens that no state kept by the
+                    engine covers (the instructions and tools of a group of agents), that beginning is read once as a request
+                    of its own, and every prompt that has it goes on from there. Same answers (off by default)
   QE_TOKEN_LOG      file that receives the token ids of every finished prompt and answer, one JSON line each (off by
                     default; bench only: it holds the text of the users)
   QE_HTTP_TRACE     1: one line REQ per request, with the times of its way to the engine and back (off by default; bench only)
@@ -93,6 +96,7 @@ for _key, _value in tuple(os.environ.items()):
     if _key.startswith("EXA_"):
         os.environ.setdefault("QE_" + _key[4:], _value)
 
+import array
 import bisect
 import collections
 import gc
@@ -134,6 +138,9 @@ if os.environ.get("QE_STANDBY", "0") not in ("0", "1"):
 LOAD_S = float(STANDBY and os.environ.get("QE_STANDBY_LOAD_S") or 300)
 LEAVE_S = float(STANDBY and os.environ.get("QE_STANDBY_LEAVE_S") or 60)  # an engine told to end is killed after this long
 AUTO_SEED = os.environ.get("QE_AUTO_SEED", "1") != "0"  # sampled request without "seed": seed derived from the request
+COMMON_START = os.environ.get("QE_COMMON_START") or "0"
+if not COMMON_START.isdecimal() or 0 < int(COMMON_START) < 1024:
+    sys.exit("QE_COMMON_START must be 0, or 1024 tokens or more")
 
 
 def auto_seed(prompt_ids, temp, top_p, top_k, max_new, stops):
@@ -308,6 +315,115 @@ TELL_S = 5.0  # once the engine has exited, time left to tell the clients
 GONE_S = 0.5  # how often a client that is owed an answer is looked at
 
 
+class Pipe:
+    """The lock of the engine's input, and since when it is held: a line that the engine does not read keeps it for ever."""
+
+    def __init__(self):
+        self.lock, self.since = threading.Lock(), None
+
+    def acquire(self, blocking=True, timeout=-1):
+        if not self.lock.acquire(blocking, timeout):
+            return False
+        self.since = time.monotonic()
+        return True
+
+    def release(self):
+        self.since = None
+        self.lock.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, *_):
+        self.release()
+
+
+class Starts:
+    """QE_COMMON_START. The engine keeps one state of a prompt, at the last multiple of 1,024 below its last token: right for the next turn of that
+    conversation, useless to another one that has the same instructions and tools before its own words. So the part they share is sent first, as a
+    request of its own for one token that nobody gets: its state is kept where it ends, and all that begin so go on from there. A state has the bits
+    of a reading from the start: whatever is supposed here, no answer changes. What the engine still holds is only supposed (it drops the oldest
+    states): the cached tokens that it reports with every answer correct that."""
+    UNIT, REST, MOST = 1024, 129, 1 << 16  # REST: tokens sent behind the last multiple, enough to join a pass; MOST: beginnings remembered
+    TAIL = 8   # last tokens of a prompt that the next turn of its conversation may write otherwise (the marks of an answer that begins)
+    AHEAD = 4  # units that a prompt must save to ask although it only goes on from an earlier one, too long to have left a state
+    TRIES, PAUSE = 3, 600  # after so many beginnings in a row that did not serve even the prompt behind them, none for so many seconds
+
+    def __init__(self, least, longest):
+        self.least, self.longest = -(-least // self.UNIT), longest // self.UNIT  # in units: worth a request of its own, and the longest state kept
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):  # a new engine holds nothing
+        with self.lock:
+            # digest of the first 1,024 k + 1 tokens of a prompt: whether the engine holds that state, what the last prompt that ended there had
+            # behind it (bytes, digest), until another one goes further, and the number of the last prompt that has said something of that state
+            self.held = collections.OrderedDict()
+            self.number = self.missed = 0
+            self.until = 0.0  # nothing is asked for before this time
+
+    def keys(self, ids):
+        """A digest for each multiple of 1,024 below the last token, and the tokens. The engine finds a state by the tokens before it and the next one."""
+        try:
+            b = array.array("i", ids).tobytes()
+        except (OverflowError, TypeError):  # not tokens: the engine says so
+            return [], b""
+        h, at, out = hashlib.blake2b(digest_size=16), 0, []
+        for end in range(4 * (self.UNIT + 1), len(b) + 1, 4 * self.UNIT):
+            h.update(memoryview(b)[at:end])
+            out.append(h.digest())
+            at = end
+        return out, b
+
+    def own(self, b, k, size=None):
+        """What a prompt has behind its multiple k, all but its last tokens, or no more than `size` bytes."""
+        at = 4 * (self.UNIT * k + 1)
+        size = max(0, len(b) - 4 * self.TAIL - at) if size is None else size
+        return size, hashlib.blake2b(memoryview(b)[at:at + size], digest_size=16).digest()
+
+    def first(self, keys, b, crowded=False):
+        """Called as a prompt is written: how many of its tokens must go before it as a request of their own (0: none), the state it should start
+        from, and its number. A prompt that only goes on from an earlier one asks for nothing: that one has left its state. If it was too long to
+        leave one, the turns to come would all be read again from far behind: the longest state is asked for, once. Not when requests wait for
+        a place: there are then more conversations than states, and it would be dropped before the next turn."""
+        with self.lock:
+            self.number += 1
+            now = [self.held.get(d) for d in keys]
+            has = max((k for k, x in enumerate(now[:self.longest], 1) if x and x[0]), default=0)
+            seen = max((k for k, x in enumerate(now, 1) if x), default=0)  # by an earlier prompt, whether held or not
+            common = min(seen, self.longest)
+            ask = has + self.least <= common < len(keys) and time.monotonic() >= self.until
+            if ask and now[seen - 1][1] and self.own(b, seen, now[seen - 1][1][0]) == now[seen - 1][1]:
+                ask = has + self.AHEAD <= common and not crowded  # the end of a prompt that left its state is held: this one was too long
+            for k, d in enumerate(keys, 1):
+                held, _, by = self.held.pop(d, (False, None, 0))
+                if ask and k == common or k == len(keys) <= self.longest:
+                    held, by = True, self.number
+                self.held[d] = held, self.own(b, k) if k == len(keys) else None, by
+            while len(self.held) > self.MOST:
+                self.held.popitem(last=False)
+            return (common * self.UNIT + self.REST, common, self.number) if ask else (0, has, self.number)
+
+    def told(self, keys, plan, cached):
+        """The prompt has been read: the engine had found `cached` of its tokens. A longer state that it should have started from is gone; its own is
+        kept. Answers end in any order: what a later prompt has said of a state stays. True: the last ones asked for were not there, there is a pause."""
+        asked, start, number = plan
+        with self.lock:
+            if asked:
+                self.missed = self.missed + 1 if cached < start * self.UNIT else 0
+            pause = self.missed == self.TRIES
+            if pause:
+                self.missed, self.until = 0, time.monotonic() + self.PAUSE
+            for k, d in enumerate(keys, 1):
+                if d in self.held:
+                    held, own, by = self.held[d]
+                    if by <= number and (k == cached // self.UNIT or k == len(keys) <= self.longest):
+                        held, by = True, number
+                    elif by <= number and cached // self.UNIT < k <= start:
+                        held, by = False, number
+                    self.held[d] = held, own, by
+            return pause
+
+
 class Engine:
     def __init__(self):
         exe = os.environ.get("QE_ENGINE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "exacta")
@@ -328,7 +444,9 @@ class Engine:
         self.max_context = 0
         self.slots = 1                        # sequences the engine decodes together (QE_SLOTS)
         self.ready = threading.Event()
-        self.wlock = threading.Lock()         # engine stdin
+        self.wlock = Pipe()                   # engine stdin
+        self.heard = 0.0                      # last line from the engine
+        self.srpt = self.behind = False  # said with READY; a library of the engine may write a line of its own before it
         self.ticket = 0                       # FIFO order among waiters
         self.started = 0                      # tickets already handed to the engine
         self.active = 0                       # generations running in the engine
@@ -339,7 +457,9 @@ class Engine:
         self.queues = {}                      # request id -> list of events + condition
         self.stopping = False                 # the engine that serves has exited, or stop() was called: nothing more is accepted
         self.asked = False                    # stop() was called: a normal exit
+        self.starts = None                    # QE_COMMON_START, once the engine has said what it holds
         threading.Thread(target=self._life if STANDBY else self._reader, daemon=True).start()
+        threading.Thread(target=self._guard, daemon=True).start()
 
     def _spawn(self):
         self.p = subprocess.Popen([self.exe, "serve", MODEL_DIR], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -441,8 +561,20 @@ class Engine:
                 pass
         self._late(p, "leaving", LEAVE_S, f"still there {LEAVE_S:.0f} s after the order to leave: killed")
 
+    def _guard(self):
+        """A request larger than the pipe holds its writer, and all the others behind it, until the engine reads it. None of them waits for an
+        answer yet, so next_event looks at nothing: the same limit is held here, from the start of that line or the last word of the engine."""
+        while True:
+            time.sleep(max(.05, min(STALL_S / 4, 5)))
+            since = self.wlock.since
+            if since is not None and time.monotonic() - max(since, self.heard) > STALL_S:
+                log(f"engine silent for {STALL_S:.0f} s, and a request could not be written to it: exiting for a restart")
+                self.p.kill()
+                os._exit(1)
+
     def _reader(self):
         for line in self.p.stdout:
+            self.heard = time.monotonic()
             parts = line.split()
             if not parts:
                 continue
@@ -458,6 +590,12 @@ class Engine:
                 self.srpt = (self.slots > 1 and (os.getenv("QE_SRPT") == "1"
                                                  or os.getenv("QE_PREEMPT_PREFILL") == "1")
                              and os.getenv("QE_SAMPLED_DRAFTS", "0") == "0")
+                self.behind = self.srpt
+                off = [n for n in ("QE_PREFIX_CACHE", "QE_PREFIX_ENTRIES") if os.getenv(n, "").strip() == "0"]
+                if int(COMMON_START) and not off and len(parts) > 2:  # else one request at a time, without kept states
+                    kept = int(os.getenv("QE_PREFIX_LEN") or (8192 if os.getenv("QE_DEFAULTS") == "0" else 14336))  # as the engine
+                    self.starts = Starts(int(COMMON_START), kept)
+                    self.behind = True  # a prompt also waits for the beginning that goes before it
                 self.progress = time.monotonic()
                 self.ready.set()
                 log(f"engine ready, context {self.max_context} tokens, {self.slots} sequence(s) at a time")
@@ -467,11 +605,11 @@ class Engine:
             if kind == "PONG":
                 continue
             rid = parts[1] if len(parts) > 1 else "-"
+            if self.behind and kind in ("TOK", "END"):  # also for a common start, which nobody waits for
+                self.progress = time.monotonic()
             q = self.queues.get(rid)
             if q is None:
                 continue
-            if self.srpt and kind in ("TOK", "END"):
-                self.progress = time.monotonic()
             with q["cv"]:
                 q["events"].append(parts)
                 q["cv"].notify()
@@ -500,11 +638,16 @@ class Engine:
             p, serves = self.p, self.ready.is_set()
         if not serves:
             p.terminate()  # still loading, or without weights: it may read its input only once the model is loaded
-        with self.wlock:
-            try:
-                p.stdin.close()
-            except OSError:
-                pass
+        if not self.wlock.acquire(timeout=TELL_S):  # held by a line that the engine does not read
+            log("the engine does not read its input: killed")
+            p.kill()
+            return
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        finally:
+            self.wlock.release()
 
     def cancel(self, rid):
         try:
@@ -512,9 +655,13 @@ class Engine:
         except (OSError, ValueError):
             pass  # the engine is gone: its last event is on its way
 
-    def send(self, line):
+    def send(self, line, before=None):
+        """before(): asked once the pipe is ours; what it returns, if anything, is written first."""
         with self.wlock:
             self._write_notes()
+            lead = before and before()
+            if lead:
+                self.p.stdin.write(lead + "\n")
             self.p.stdin.write(line + "\n")
             self.p.stdin.flush()
             if TRACE and line.startswith("GEN "):
@@ -591,6 +738,15 @@ class Engine:
         self.queues[rid] = q
         cancelled = finished = False
         looked = time.monotonic()
+        starts, plan = self.starts, (0, 0, 0)
+        keys, tokens = starts.keys(prompt_ids) if starts else (None, b"")
+
+        def common():
+            nonlocal plan
+            plan = starts.first(keys, tokens, self.waiting > self.slots)
+            if plan[0]:
+                log(f"common start: {plan[1] * starts.UNIT} tokens are read once for the prompts that begin with them")
+                return f"GEN start-{rid} 1 {drafts} 0 0 1 0 {plan[0]} " + " ".join(map(str, prompt_ids[:plan[0]]))
 
         def next_event(watch=None):
             nonlocal looked
@@ -605,7 +761,7 @@ class Engine:
                             raise ClientGone
                     if q["events"]:
                         break
-                    if self.srpt and not received:
+                    if self.behind and not received:
                         # Time behind other generations is not an engine stall.
                         deadline = max(deadline, self.progress + STALL_S)
                     left = deadline - time.monotonic()
@@ -622,7 +778,7 @@ class Engine:
                 if self.stopping:
                     raise OSError
                 self.send(f"GEN {rid} {max_new} {drafts} {temp:.6g} {top_k} {top_p:.6g} {seed} {len(prompt_ids)} "
-                          + " ".join(map(str, prompt_ids)))
+                          + " ".join(map(str, prompt_ids)), common if keys else None)
             except (OSError, ValueError):  # the engine is gone, or its input already closed
                 finished = True
                 raise Interrupted from None
@@ -644,6 +800,8 @@ class Engine:
                     finished = True
                     if ev[2] == "cancel" and not cancelled:
                         raise Interrupted
+                    if keys and len(ev) > 7 and int(ev[3]) and starts.told(keys, plan, int(ev[7])):  # no token: cancelled before it was read
+                        log(f"common start: the engine did not have the last three of them, none is asked for during {starts.PAUSE} s (QE_PREFIX_LEN, QE_PREFIX_ENTRIES)")
                     return ev[2], int(ev[3]), float(ev[5]), float(ev[6]), int(ev[7]) if len(ev) > 7 else 0
                 elif ev[0] == "ERR":
                     finished = True
@@ -735,21 +893,22 @@ def run(prompt_ids, max_new, stops, on_text, drafts=DRAFTS, sampling=(0.0, 0, 1.
                     cut = True
                     break
                 gen_ids.append(t)
+                before = len(text)
                 text += d.add([t])
                 ends.append(len(text))
-            if not cut:
-                for s in stops:
-                    i = text.find(s)
-                    if i >= 0:
-                        text = text[:i]
-                        # token ids (return_token_ids) and the token count: only the tokens whose text lies
-                        # entirely before the stop string
-                        keep = bisect.bisect_right(ends, i)
-                        n -= len(gen_ids) - keep
-                        del gen_ids[keep:], ends[keep:]
-                        finish = "stop"
-                        cut = cut_by_string = True
-                        break
+                # Looked for after each token: the engine gives several at a time, the end of the answer may be among them,
+                # and what is answered must not depend on how they are grouped.
+                at = [i for i in (text.find(s, max(0, before - len(s) + 1)) for s in stops) if i >= 0]
+                if at:
+                    text = text[:min(at)]
+                    # token ids (return_token_ids) and the token count: only the tokens whose text lies
+                    # entirely before the stop string, not the first part of a character that belongs to it
+                    n = bisect.bisect_left(ends, len(text))
+                    n += ends[n] == len(text) > 0
+                    del gen_ids[n:], ends[n:]
+                    finish = "stop"
+                    cut = cut_by_string = True
+                    break
             safe = len(text) if cut else max(sent, len(text) - hold)
             if safe > sent:
                 on_text(text[sent:safe])

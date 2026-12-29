@@ -1,7 +1,7 @@
 # vLLM baseline
 
 How vLLM was run for the comparisons of `results/` and `bench/README.md`: the same model, the same two
-machines, tensor parallel 2 over the same link. Not needed to run qengine.
+machines, tensor parallel 2 over the same link. Not needed to run Exacta.
 
 | File | Purpose |
 |---|---|

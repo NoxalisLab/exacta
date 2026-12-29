@@ -21,26 +21,35 @@ from pathlib import Path
 SERVER = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else str(Path(__file__).parents[1] / "server/exacta_server.py")
 
 ENGINE = r'''#!/usr/bin/env python3
-import os, signal, sys, threading, time
+import os, select, signal, sys, threading, time
 D = os.path.dirname(os.path.abspath(__file__)); run = {}; lock = threading.Lock(); log = open(D + "/seen", "a", buffering=1)
 def out(*a):
     with lock: print(*a, flush=True)
 def leave(why):
     for r in list(run): out("END", r, "cancel", run[r][0], 3, 1.0, 1.0, 0)
     os._exit(0)
+def lines():  # as the engine: its input is looked at from time to time, and not at all while it is frozen
+    b = b""
+    while True:
+        while os.path.exists(D + "/deaf"): time.sleep(.02)
+        if not select.select([0], [], [], .02)[0]: continue
+        c = os.read(0, 65536)
+        if not c: return
+        *full, b = (b + c).split(b"\n")
+        for l in full: yield l.decode()
 def read():
-    for l in sys.stdin:
+    for l in lines():
         w = l.split(); log.write(" ".join(w[:2]) + "\n")
         if w[0] == "GEN": run[w[1]] = [0, int(w[2])]
         elif w[0] == "CANCEL" and w[1] in run: n = run.pop(w[1])[0]; out("END", w[1], "cancel", n, 3, 1.0, 1.0, 0)
     leave("eof")
 while os.path.exists(D + "/loading"): time.sleep(.02)
-threading.Thread(target=read, daemon=True).start(); out("READY 100000", os.environ["QE_SLOTS"])
+threading.Thread(target=read, daemon=True).start(); out("NCCL version 2.31.2+cuda13.3"); out("READY 100000", os.environ["QE_SLOTS"])  # NCCL writes that line of its own on rank 0
 while True:
     time.sleep(.02)
     if os.path.exists(D + "/end"): leave("end")
     if os.path.exists(D + "/crash"): os._exit(7)
-    for r in list(run):
+    for r in [] if os.path.exists(D + "/frozen") else list(run):
         q = run.get(r)
         if q is None: continue
         q[0] += 1; out("TOK", r, 100 + q[0])
@@ -109,7 +118,7 @@ class Service:
             c.request("GET", path)
         else:
             b = dict(max_tokens=n, temperature=0, stream=stream, return_token_ids=True, **more)
-            b.update({"messages": [{"role": "user", "content": "x"}]} if chat else {"prompt": [5, 6, 7]})
+            b.update({"messages": [{"role": "user", "content": "x"}]} if chat else {"prompt": [5, 6, 7]} if "prompt" not in more else {})
             c.request("POST", "/v1/chat/completions" if chat else "/v1/completions", json.dumps(b))
         r = c.getresponse()
         data = r.read()
@@ -217,6 +226,79 @@ def loading():
         s.close()
 
 
+LONG = [123456] * 20000  # 140 kB on the line: more than a pipe holds
+
+
+def deaf(name, during, code, ms="1500"):
+    """The engine no longer reads its input and says nothing. A request larger than the pipe blocks its writer: nobody waits for an answer yet."""
+    ENV.update(QE_STALL_SECONDS=str(float(ms) / 1000))
+    s = Service(slots=4)
+    try:
+        during(s, name)
+        try:
+            r = s.p.wait(12)
+        except subprocess.TimeoutExpired:
+            r = "still running"
+        check(f"{name}: exit code {code}", r == code, str(r))
+    finally:
+        s.close()
+        ENV.clear()
+
+
+def blocked(s, name):
+    (s.d / "deaf").touch()
+    time.sleep(.1)
+    a = s.later(5, prompt=LONG)
+    time.sleep(.2)
+    b = s.later(5)  # behind the first one: it cannot be written either
+    r = a(), b()
+    check(f"{name}: no answer is given for a whole one", all(x[0] != 200 for x in r), str(r)[:200])
+
+
+def left(s, name):
+    """An answer runs when the engine freezes. Its client leaves before the limit, and the word that cancels it waits behind the blocked line."""
+    c = socket.create_connection(("127.0.0.1", s.port))
+    b = json.dumps(dict(prompt=[5], max_tokens=10 ** 4, stream=True, temperature=0)).encode()
+    c.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+    c.recv(100)
+    (s.d / "deaf").touch()
+    (s.d / "frozen").touch()
+    time.sleep(.1)
+    a = s.later(5, prompt=LONG)
+    time.sleep(.2)
+    c.close()
+    check(f"{name}: no answer is given for a whole one", a()[0] != 200)
+
+
+def term(s, name):
+    (s.d / "deaf").touch()
+    time.sleep(.1)
+    a = s.later(5, prompt=LONG)
+    time.sleep(1.5)  # it must hold the pipe before the signal, on a busy machine too: else it is refused at once and nothing is blocked
+    s.p.send_signal(signal.SIGTERM)
+    cut_plain(name, a())
+
+
+def busy():
+    """The engine reads its input late, twice: it is silent for less than the limit, then for more but it answers others meanwhile. Nothing is stopped."""
+    ENV.update(QE_STALL_SECONDS="1.5")
+    s = Service(slots=4)
+    try:
+        for n, wait in ((5, .9), (170, 2.6)):  # tokens of the answer that runs meanwhile, seconds without a look at the input
+            first = s.later(n)
+            time.sleep(.2)
+            (s.d / "deaf").touch()
+            time.sleep(.1)
+            long = s.later(5, prompt=LONG)
+            time.sleep(wait)
+            (s.d / "deaf").unlink()
+            a, b = first(), long()
+            check(f"an engine that reads {wait} s late is left alone", all(r[0] == 200 and len(r[1]["choices"][0]["token_ids"]) == k for r, k in ((a, n), (b, 5))), str((a, b))[:200])
+    finally:
+        s.close()
+        ENV.clear()
+
+
 def main():
     s = Service()
     try:
@@ -227,6 +309,10 @@ def main():
     ending("engine crashes", lambda s: (s.d / "crash").touch(), 1)
     ending("SIGTERM", lambda s: s.p.send_signal(signal.SIGTERM), 0)
     loading()
+    deaf("an engine that no longer reads", blocked, 1)
+    deaf("an engine that no longer reads, its last client gone", left, 1)
+    deaf("SIGTERM while a request cannot be written", term, 0, "60000")
+    busy()
     print("FAILED: %d" % failures if failures else "ALL OK")
     sys.exit(bool(failures))
 

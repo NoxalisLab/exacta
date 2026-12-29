@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.2.1 (2026-12-29)
+
+The engine is the one of v0.2.0, file for file. Only the HTTP front changes. **The answers are the same**, but for requests with `stop` in which a string was missed: their text now
+ends before it, with fewer tokens counted and fewer `token_ids`.
+
+**The project is now called Exacta; it was called qengine.** Same project, same repository, new address: <https://github.com/NoxalisLab/exacta>. GitHub sends the old address there. Nothing changes in what is
+installed: the files, the binary, the container and the image are named `exacta` since v0.2.0. The served name `"qengine"` (`"exacta"` works too), the field `"qengine"` of the API, `QENGINE_NO_GRAPHS` and the
+draft head's repository `noxalis/qengine-mtp2` keep the old name, so that no client and no installation breaks. The entries below keep the name of their time.
+
+### Repaired
+
+- **A service could stay silent for ever.** When the engine says nothing for `QE_STALL_SECONDS` (600), the front kills it and ends, and the supervisor (the systemd unit of the package) starts both
+  ranks again. That limit was only looked at by a request that waits for its answer. A request larger than the pipe to the engine (64 KiB, about 14,000 tokens) is written only as fast as the engine
+  reads it: if the engine was alive but no longer read, nobody waited for an answer yet, `/health` said `ok`, and all the others waited behind that one. A stop waited too. The limit now also holds for a
+  request that cannot be written, and a stop that finds one in its way kills the engine. There since v0.1.x. (`tests/server_stop_test.py`)
+- **A stop string could be missed.** The engine gives several tokens at a time. When a string of `stop` came together with the end of the answer, nobody looked for it: it stayed in the text, with what
+  followed it, and its tokens were counted. When two strings came together, the first of the list won, not the first of the text. So the same request could end in two different ways, by the chance of how
+  its tokens were grouped. The strings are now looked for after each token. Requests without `stop` are not concerned. There since v0.1.x. (`tests/server_words_test.py`)
+  Measured on 29 December with our development engine set as v0.2.0 (693 of its 697 kernels are those of v0.2.0, byte for byte), on 70 questions chosen because most of
+  their answers end with such a string, asked alone, 8 and 32 at a time: v0.2.0 left it in 134 answers of 252 (53 %), v0.2.1 in none, and v0.2.0 without drafts in none;
+  with v0.2.0, 29 questions of 70 did not always end the same way.
+  Also: when a stop string begins with a character made of several tokens, the first of these was counted and given in `token_ids`; no longer.
+- `install.sh`, `start.sh` and `exacta.conf.example` said that a start takes about 4-5 minutes. It takes about three (README, "Cold start"). Only these three lines of the package change.
+
+### New, off by default
+
+- **The instructions and tools that agents share are no longer read for each of them: `QE_COMMON_START=1024`.** The engine keeps the state of a prompt where that prompt ends: right for the next turn of the same
+  conversation, useless to another agent that only has the same beginning. The first agent reads its prompt as before. When a second one comes, the front sees that its prompt begins like an earlier one: unless that prompt itself leaves the state of what they share, it sends that beginning first, as a
+  request of its own for one word that nobody gets, and all those that begin so go on from its state, as long as the engine keeps it. Nothing is asked for when nothing is shared, nor for a
+  conversation that only goes on, but for one case: a prompt of 15,361 tokens or more leaves no state at all (the longest one, `QE_PREFIX_LEN`, has 14,336), so a conversation that begins with that many was
+  read whole at every turn. Now its second turn asks for the longest state, if that saves it 4,096 tokens and no request waits for a place. What it costs: for each beginning, 129 tokens read twice, a request of one token that the prompt
+  behind it waits for, and one of the kept states.
+  Measured on 29 December, one run of each, side by side, with the same development engine: 64 agents of 4 turns, 32 places. With the same 7,811 tokens in front of every
+  agent the whole load takes 426 s instead of 719 (40.8 % less), with 2,901 tokens 460 s instead of 540 (14.9 % less); 512 answers of 512 are those of v0.2.0. vLLM at its
+  usual setting, which finds the common beginning by itself, takes 213 s and 193 s: it stays ahead there. Known limit: when the table of kept states (32) is full, the
+  engine can drop a new beginning once, before it has served the first agents that wait for it; it is then read again and stays. The load with 2,901 tokens came second,
+  with a full table: the beginning served 32 of its 64 first prompts. The load with 7,811 tokens came first, on an almost empty table, the good case (63 of 64); on a full
+  table it would take up to about 10 % longer (calculated, not measured). (`tests/server_start_test.py`)
+
 ## v0.2.0 (2026-12-29)
 
 The engine changes for the first time since v0.1.3 (2026-12-15): v0.1.4 only fixed the HTTP front. Same model (Qwen4-35B-A3B), same
@@ -88,10 +127,10 @@ BF16 arithmetic, no quantisation, two DGX Spark. **None of the options that are 
   `off` deletes it (README, "Fast start").
 - **Known weakness, found on 29 December 2026 by reading the code, shortly before this release; v0.1.x has it too.** If the engine freezes without exiting while no answer
   is in progress, and the next request is larger than the pipe between the front and the engine (64 KiB, a prompt of about 14,000 tokens on our texts), the restart after 10
-  minutes never comes and the service has to be restarted by hand (README, "Honest limits"). No word of an answer is concerned.
+  minutes never comes and the service has to be restarted by hand. No word of an answer is concerned. Repaired in v0.2.1.
 - **Known defect, found on 29 December 2026 after this release; v0.1.x has it too.** The engine gives several tokens at a time. If a string of `stop` comes in the same group as
   the end of the answer, nobody looks for it: it stays in the text, with what follows it, and its tokens are counted. If two of them come in the same group, the first of the
-  list wins, not the first of the text. Requests without `stop` are not concerned.
+  list wins, not the first of the text. Requests without `stop` are not concerned. Repaired in v0.2.1.
 - `WARMUP` in `exacta.conf` (`QE_WARMUP`): 1 as before; 2 says ready first and tries the engine out behind, while nobody asks. 2 was tried
   with the image of the weights and its test refused it. From the order to start, the first word came 1.09 to 1.74 s sooner, 1.5 s asked every time;
   one piece of the warm-up held the engine for 908 ms, 800 allowed. A question sent as soon as the engine says ready waits 0.7 to 0.8 s longer than with 1.
@@ -246,7 +285,7 @@ Two DGX Spark, 2026-12-28. The package was installed by its own `package/install
 - `package/faststart.sh`, `stop.sh` and the refusals of `start.sh` passed a separate test on the machines the same day.
 - `tests/server_stop_test.py` and `tests/server_words_test.py`: all checks pass.
 
-**The whole installation, from nothing.** Played on 2026-12-29 on commit 98aa21e5, the one tagged v0.2.0, before it was published (only `.md` files changed since): a clone of this repository, an empty
+**The whole installation, from nothing.** Played on 2026-12-29 on commit 98aa21e5, the one tagged v0.2.0, before it was published: a clone of this repository, an empty
 home folder, no account, `install.sh` without option, images built without cache. **Every point passed, every step at the first try.**
 
 - 681 s for `package/install.sh`: sums of the checkpoint (already on the disk), draft head downloaded, NCCL from the wheel, engine built, runtime image from
