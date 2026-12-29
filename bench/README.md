@@ -223,7 +223,7 @@ whose prompt pass and decode pass round differently disagrees with itself.
 
 Imported from the scripts of 13 December 2026, with hard-coded addresses and paths turned into
 arguments: `agents.py`, `outputs.py` (was `q1.py`), `reread.py` (`v1.py`), `dist.py`,
-`page/` (`build_page.py`, `page_template.html`, `meta.json`; the builder reproduces that day's page
+`page/` (`build_page.py`, `page_template.html`, `meta.example.json`; the builder reproduces that day's page
 byte for byte from the recorded runs), `fidelity/hf_reference.py` (the two CPU reference scripts
 merged). Rewritten: `speed.py` (the earlier script existed only on the machines and sent one prompt
 to all streams), `fidelity/fidelity.py` (earlier `tools/validate.py`, with a hard-coded import path).

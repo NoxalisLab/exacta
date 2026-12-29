@@ -3,7 +3,7 @@
 ## v0.2.0 (2026-12-29)
 
 The engine changes for the first time since v0.1.3 (2026-12-15): v0.1.4 only fixed the HTTP front. Same model (Qwen4-35B-A3B), same
-BF16 arithmetic, no quantisation, two DGX Spark. **None of the options below changes a word of an answer.**
+BF16 arithmetic, no quantisation, two DGX Spark. **None of the options that are on by default changes a word of an answer.**
 
 ### Read this before you upgrade
 
@@ -82,89 +82,79 @@ BF16 arithmetic, no quantisation, two DGX Spark. **None of the options below cha
   about 0.7 s: seen on the machines, one full collection of 670 ms holds the whole front. `QE_HTTP_TRACE=1` (bench only, off) writes the times of each request.
 - Listen backlog of 256 (`QE_HTTP_BACKLOG`). 0.1.4 kept 5 connections waiting: when tens of clients connected at once, some were reset ("Connection
   reset by peer") and got an error unless they tried again.
-- Off, and never turned on by itself: fast start from an image of the weights (`QE_WEIGHTS_IMAGE`), ready after 20 to 23 s instead of 159 to 163 s. It
+- Off, and never turned on by itself: fast start from an image of the weights (`QE_WEIGHTS_IMAGE`), ready after 20 to 34 s instead of 159 to 177 s in the tests that
+  compare the two. It
   takes one more file of about 96 GB on the head's disk. `package/faststart.sh on` checks the room, asks, writes it, checks every byte and turns it on;
   `off` deletes it (README, "Fast start").
+- **Known weakness, found on 29 December 2026 by reading the code, shortly before this release; v0.1.x has it too.** If the engine freezes without exiting while no answer
+  is in progress, and the next request is larger than the pipe between the front and the engine (64 KiB, a prompt of about 14,000 tokens on our texts), the restart after 10
+  minutes never comes and the service has to be restarted by hand (README, "Honest limits"). No word of an answer is concerned.
+- **Known defect, found on 29 December 2026 after this release; v0.1.x has it too.** The engine gives several tokens at a time. If a string of `stop` comes in the same group as
+  the end of the answer, nobody looks for it: it stays in the text, with what follows it, and its tokens are counted. If two of them come in the same group, the first of the
+  list wins, not the first of the text. Requests without `stop` are not concerned.
 - `WARMUP` in `exacta.conf` (`QE_WARMUP`): 1 as before; 2 says ready first and tries the engine out behind, while nobody asks. 2 was tried
   with the image of the weights and its test refused it. From the order to start, the first word came 1.09 to 1.74 s sooner, 1.5 s asked every time;
   one piece of the warm-up held the engine for 908 ms, 800 allowed. A question sent as soon as the engine says ready waits 0.7 to 0.8 s longer than with 1.
 - Off by default, documented: change of model without a cold start
   (`QE_STANDBY=1`), the v15 arithmetic for prompts (`QE_V15=1`: BF16 too, but other words than v14).
 
-### Measured against vLLM, the same day (2026-12-28)
+### Measured against vLLM (2026-12-28 and 2026-12-29)
+
+Corrected on 29 December, after the release: the second runs of vLLM were played that morning.
 
 **As installed, qengine gives more tokens per second than vLLM with 1, 8 and 32 conversations, and fewer with 64. Set to 64 places, qengine and vLLM are level with 64 conversations.
-The first word comes later than with vLLM in every test of it below.** With 32 and 64 conversations and with bursts this holds against both settings of vLLM below;
-with 1 and 8 conversations only the one with FP8 caches was measured.
+The first word comes later than with vLLM in every test of it below.** This holds against both settings of vLLM below.
 
-Two DGX Spark, each engine alone, three rounds in turn, same texts, rules written before the measure; the rows marked (1) also use a second session of vLLM. vLLM has 64 places in both settings:
+Two DGX Spark, each engine alone, three rounds in turn on 28 December, same texts, rules written before the measure; the marked rows also use two later sessions of vLLM. vLLM has 64 places in both settings:
 
 - *FP8 caches*: with an NVFP4 copy of the head for its drafts. It holds its caches in fewer bits than qengine, which has nothing below BF16. In the three rounds it
   was faster than the other setting, or level, on every line that has both, except 32 conversations with long answers (0.5 % less).
 - *Equal precision*: the same, with BF16 caches. The drafts of vLLM use an NVFP4 copy of the head; it only proposes: by construction the BF16 head
   checks every token (not measured here).
 
-**The option `--disable-flashinfer-autotune`, and the rows marked (1).** In the three rounds both settings of vLLM ran with this option. The [vLLM page for this model](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
-says to remove it "for the best prefill speed", that is to read prompts faster. So we measured vLLM with FP8 caches again the same evening, alone, with the same texts:
-**four runs, two with the option and two without**. By a rule written before that measure, the tables take the better number of vLLM as soon as it is
-1 % better, even where the gap is not separated from the noise between runs. Five loads change.
+**The rows marked (1), (2) and (3): other settings of vLLM.** In the three rounds both settings of vLLM ran with `--disable-flashinfer-autotune`. The [vLLM page for this model](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
+says to remove it "for the best prefill speed", that is to read prompts faster, and advises other options. So we measured vLLM again, alone, with the same texts, in the evening of 28 December
+and in the morning of 29 December. By a rule written before that measure, the column with FP8 caches takes, at each load, the best of the settings of vLLM that have two runs, as soon as it gains 1 % on the setting of the three rounds,
+even where that gain is not separated from the noise between runs. That favours vLLM: no single setting gave all of these numbers. Where none gains 1 %, the number of the three rounds stays: 8 conversations and 64 long answers.
+Compared with the three rounds alone, six loads of eight change against FP8 caches, all eight at equal precision. No row goes from ahead to behind, or the other way; one goes from ahead to level (4).
 
-| Load | vLLM with the option | without it | without it, vLLM is | spreads of both, added | by the rules written before |
-|---|---|---|---|---|---|
-| 1 conversation, first word | 0.142 s | 0.141 s | 1.3 % faster | 1.3 points | not separated from noise |
-| 1 conversation, tokens/s | 73.4 | 74.0 | 0.8 % faster | 0.6 points | level within 2 % |
-| 8 conversations, tokens/s in all | 229.7 | 230.9 | 0.5 % faster | 0.4 points | level within 2 % |
-| Burst of 16 prompts, last first word | 3.45 s | 3.39 s | 1.7 % faster | 6.5 points | not separated from noise |
-| Burst of 32 prompts, last first word | 6.91 s | 6.71 s | 3.0 % faster | 1.5 points | **faster** |
-| Burst of 64 prompts, last first word | 13.87 s | 13.58 s | 2.1 % faster | 2.3 points | not separated from noise |
-| 32 conversations, long answers, tokens/s in all | 476.8 | 482.4 | 1.2 % faster | 1.3 points | not separated from noise |
-| 64 conversations, long answers, tokens/s in all | 655.0 | 651.7 | 0.5 % slower | 1.5 points | not separated from noise |
+| Load, FP8 caches | three rounds | same setting, again | (1) without the option | gap | | (2) without it, drafts drawn at random | gap | |
+|---|---|---|---|---|---|---|---|---|
+| 1 conversation, first word | 0.142 s | 0.141 s | 0.141 s | +1.3 % | not separated from noise | 0.144 s | -1.8 % | not separated from noise |
+| 1 conversation, tokens/s | 73.5 | 73.4 | 74.0 | +0.8 % | level within 2 % | 74.3 | +1.2 % | **faster** |
+| 8 conversations, tokens/s in all | 227.8 | 229.9 | 230.9 | +0.5 % | level within 2 % | 231.6 | +0.9 % | level within 2 % |
+| Burst of 16 prompts, last first word | 3.48 s | 3.48 s | 3.39 s | +1.7 % | not separated from noise | 3.44 s | +1.3 % | not separated from noise |
+| Burst of 32 prompts, last first word | 6.88 s | 6.91 s | 6.71 s | +3.0 % | **faster** | 6.76 s | +2.1 % | not separated from noise |
+| Burst of 64 prompts, last first word | 13.95 s | 13.87 s | 13.58 s | +2.1 % | not separated from noise | 13.59 s | +2.2 % | **faster** |
+| 32 conversations, long answers, tokens/s in all | 476.5 | 478.2 | 482.4 | +1.2 % | not separated from noise | 488.4 | +2.3 % | **faster** |
+| 64 conversations, long answers, tokens/s in all | 656.8 | 656.4 | 651.7 | -0.5 % | not separated from noise | 661.8 | +0.7 % | not separated from noise |
 
-No row goes from ahead to behind, or the other way, with these numbers or with those of the settings tried once (below); one goes from ahead to level (2). With the option, the three rounds gave 0.142 s, 476.5 tokens/s, 3.48 s, 6.88 s and 13.95 s
-for the five rows marked (1), in the order of the first table below; against these numbers the gaps of the first table were 17 %, 9.9 %, 11 %, 11 % and 47 %.
+Two runs of each new setting, 4 of the setting of the three rounds played again. Each run is compared with that setting in its own session: two numbers that look equal here can have a gap. +: vLLM is faster than with that setting.
+With the numbers of the three rounds alone, the first table below would say: first word of one conversation, behind, the wait is 17 % longer; 1 conversation, ahead, 54.6 % more; burst of 16 prompts, behind, the wait is 11 % longer; burst of 32 prompts, behind, the wait is 11 % longer; burst of 64 prompts, behind, the wait is 47 % longer; 32 long answers, ahead, 9.9 % more.
 
-- **qengine was not played again that evening.** In the rows marked (1) the gap joins two sessions: the gap of the three rounds, corrected by the gap between the two settings
-  of vLLM. With the option, vLLM gave that evening what it gave in the three rounds (inside their range, widened by 1 %).
-- **The column at equal precision was measured with the option**, not without it: there the gap may be worse for qengine than written.
-- **Three other settings that vLLM advises were tried the same evening, without that option: two ran once, the third was refused. Their numbers are not in the columns of vLLM, which ask
-  for two runs.** The gaps are against the better of the two of that evening, with or without the option, load by load:
-  - *drafts drawn at random* (`"draft_sample_method": "probabilistic"`): 1.3 % faster on 32 long answers and 1.1 % on 64; 2.3 % slower on the first word of one conversation, and 2.4 % on
-    the burst of 16 prompts, where two runs of one setting already differ by 4.8 %; within 0.6 % on the four others. A second run will settle it, and this text will be corrected if needed;
-  - *3 drafts, with graphs for prompts up to 8,192 tokens* (`"num_speculative_tokens": 3`, `--compilation-config.max_prefill_cudagraph_capture_tokens=8192`): slower at all eight loads, by 3.4 to 8.0 %;
-  - *`--use-replayssm`* (with `--mamba-backend=triton`): refused by our image of vLLM as long as drafts are on: "GDN ReplaySSM does not support speculative decoding yet". Not tried without drafts.
-
-  Number by number:
-
-  | Load | drafts drawn at random | against the better of the two | 3 drafts, longer graphs | against the better of the two |
-  |---|---|---|---|---|
-  | 1 conversation, first word | 0.144 s | 2.3 % slower | 0.148 s | 5.0 % slower |
-  | 1 conversation, tokens/s | 74.4 | 0.6 % faster | 71.2 | 3.8 % slower |
-  | 8 conversations, tokens/s in all | 231.5 | 0.3 % faster | 220.3 | 4.6 % slower |
-  | Burst of 16 prompts, last first word | 3.47 s | 2.4 % slower | 3.53 s | 3.8 % slower |
-  | Burst of 32 prompts, last first word | 6.71 s | the same | 6.98 s | 3.9 % slower |
-  | Burst of 64 prompts, last first word | 13.55 s | 0.2 % faster | 14.06 s | 3.4 % slower |
-  | 32 conversations, long answers, tokens/s in all | 488.8 | 1.3 % faster | 443.8 | 8.0 % slower |
-  | 64 conversations, long answers, tokens/s in all | 662.3 | 1.1 % faster | 604.9 | 7.7 % slower |
-
+- (1) *Without the option*, two runs: faster by 1 % or more on: first word of one conversation 1.3 %, burst of 16 prompts 1.7 %, burst of 32 prompts 3.0 %, burst of 64 prompts 2.1 %, 32 long answers 1.2 %. Separated from the noise between runs: burst of 32 prompts.
+- (2) *Without the option, drafts drawn at random* (`"draft_sample_method": "probabilistic"`), two runs: faster by 1 % or more on: 1 conversation 1.2 %, burst of 16 prompts 1.3 %, burst of 32 prompts 2.1 %, burst of 64 prompts 2.2 %, 32 long answers 2.3 %; slower by 1 % or more on: first word of one conversation 1.8 %. Separated from the noise between runs: 1 conversation, burst of 64 prompts and 32 long answers.
+- *3 drafts, with graphs for prompts up to 8,192 tokens* (`"num_speculative_tokens": 3`, `--compilation-config.max_prefill_cudagraph_capture_tokens=8192`), one run: slower at all eight loads, by 3.4 to 8.0 %, than the better of the setting of the three rounds and (1). By the rule it was not played again.
+- *`--use-replayssm`* (with `--mamba-backend=triton`): refused by our image of vLLM as long as drafts are on: "GDN ReplaySSM does not support speculative decoding yet". Not tried without drafts.
 - NVFP4 caches, which the page advises first, were not tried: the page asks for another image of vLLM than ours.
-- (2) **With 64 places and 64 conversations we write level, not ahead.** By the rule of the three rounds qengine is ahead, 2.6 % more. Against drafts drawn at random it would be about
-  1.5 % more [calculated, one run: the 2.6 % corrected by the 1.1 % of that evening, as in the rows (1)]: too little to be called a lead before the second run. At equal precision (3.4 % more) these drafts were not measured; we write level there too.
-- **The other leads in tokens per second stay, a little smaller** against drafts drawn at random [calculated, one run; the number of the tables between brackets]:
-  52.5 % more with 1 conversation (54.6 %), 29.0 % with 8 conversations (30.0 %), 7.2 % with 32 as installed (8.6 %), 9.4 % with 32 when set to 64 places (10.8 %).
-  With 64 conversations as installed qengine stays behind: 21.7 % less (20.8 %).
+- **qengine was not played again.** In the marked rows the gap joins two sessions: the gap of the three rounds, corrected by the gap between the two settings of vLLM. So it is not exactly
+  the ratio of the two numbers shown: they are up to 1.5 points apart. The setting of the three rounds, played again, gave what it had given (inside their range, widened by 1 %).
+- (3) *Equal precision*, measured again in the morning of 29 December without the option, two runs, with 1 and 8 conversations too. At the five loads that the three rounds have too, vLLM is better than it was there, and the new number takes the place of the old one. The old ones, measured with the option: burst of 16 prompts 3.58 s (qengine behind, the wait is 8 % longer); burst of 32 prompts 7.10 s (qengine behind, the wait is 8 % longer); burst of 64 prompts 14.31 s (qengine behind, the wait is 43 % longer); 32 long answers 478.9 tokens/s (qengine ahead, 9.3 % more); 64 long answers 651.5 tokens/s (qengine behind, 20.2 % less). The two columns of vLLM come from different sessions: they are not to be compared with each other.
+- (4) **With 64 places and 64 conversations we write level, not ahead**, though the rule says ahead by 2.6 %, against the setting of the three rounds. Against drafts drawn at random it is 1.8 % more
+  [calculated the same way], not separated from the noise between runs: too little to be called a lead. At equal precision these drafts were not measured; we write level there too.
 
 1. *The package as it is installed: 32 places of 32,768 tokens.*
 
 | Load | qengine, 32 places | vLLM, FP8 caches | vLLM, equal precision | qengine against FP8 caches | at equal precision |
 |---|---|---|---|---|---|
-| 1 conversation, tokens/s | 113.8 | 73.5 | not measured | **ahead**, 54.6 % more | not measured |
-| 1 conversation, first word | 0.166 s | 0.141 s (1) | not measured | **behind**, the wait is 19 % longer | not measured |
-| 8 conversations, tokens/s in all | 296.2 | 227.8 | not measured | **ahead**, 30.0 % more | not measured |
-| 32 conversations, long answers, tokens/s in all | 523.6 | 482.4 (1) | 478.9 | **ahead**, 8.6 % more | **ahead**, 9.3 % more |
-| 64 conversations, long answers, tokens/s in all | 520.0 | 656.8 | 651.5 | **behind**, 20.8 % less | **behind**, 20.2 % less |
-| Burst of 16 prompts, last first word | 3.85 s | 3.39 s (1) | 3.58 s | **behind**, the wait is 13 % longer | **behind**, the wait is 8 % longer |
-| Burst of 32 prompts, last first word | 7.66 s | 6.71 s (1) | 7.10 s | **behind**, the wait is 15 % longer | **behind**, the wait is 8 % longer |
-| Burst of 64 prompts, last first word | 20.52 s | 13.58 s (1) | 14.31 s | **behind**, the wait is 50 % longer | **behind**, the wait is 43 % longer |
+| 1 conversation, tokens/s | 113.8 | 74.3 (2) | 74.5 (3) | **ahead**, 52.7 % more | **ahead**, 52.4 % more |
+| 1 conversation, first word | 0.166 s | 0.141 s (1) | 0.140 s (3) | **behind**, the wait is 19 % longer | **behind**, the wait is 18 % longer |
+| 8 conversations, tokens/s in all | 296.2 | 227.8 | 232.1 (3) | **ahead**, 30.0 % more | **ahead**, 29.0 % more |
+| 32 conversations, long answers, tokens/s in all | 523.6 | 488.4 (2) | 482.5 (3) | **ahead**, 7.4 % more | **ahead**, 9.2 % more |
+| 64 conversations, long answers, tokens/s in all | 520.0 | 656.8 | 659.7 (3) | **behind**, 20.8 % less | **behind**, 21.0 % less |
+| Burst of 16 prompts, last first word | 3.85 s | 3.39 s (1) | 3.42 s (3) | **behind**, the wait is 13 % longer | **behind**, the wait is 14 % longer |
+| Burst of 32 prompts, last first word | 7.66 s | 6.71 s (1) | 6.86 s (3) | **behind**, the wait is 15 % longer | **behind**, the wait is 12 % longer |
+| Burst of 64 prompts, last first word | 20.52 s | 13.59 s (2) | 13.87 s (3) | **behind**, the wait is 50 % longer | **behind**, the wait is 47 % longer |
 | *not judged:* 32 conversations, short questions, median first word | 1.1 s | 0.5 s | 0.5 s | later | later |
 | *not judged:* 64 conversations, short questions, median first word | 11 s | 0.7 s | 0.8 s | later | later |
 
@@ -174,11 +164,11 @@ With 64 conversations, 32 of them wait for a place: that is where the 11 s and t
 
 | Load | qengine, 64 places | vLLM, FP8 caches | vLLM, equal precision | qengine against FP8 caches | at equal precision |
 |---|---|---|---|---|---|
-| 32 conversations, long answers, tokens/s in all | 534.3 | 482.4 (1) | 478.9 | **ahead**, 10.8 % more | **ahead**, 11.6 % more |
-| 64 conversations, long answers, tokens/s in all | 673.7 | 656.8 | 651.5 | level (2), 2.6 % more; about 1.5 % more against drafts drawn at random [calculated, one run] | level (2), 3.4 % more |
-| Burst of 16 prompts, last first word | 3.78 s | 3.39 s (1) | 3.58 s | **behind**, the wait is 11 % longer | **behind**, the wait is 6 % longer |
-| Burst of 32 prompts, last first word | 7.60 s | 6.71 s (1) | 7.10 s | **behind**, the wait is 14 % longer | **behind**, the wait is 7 % longer |
-| Burst of 64 prompts, last first word | 15.46 s | 13.58 s (1) | 14.31 s | **behind**, the wait is 13 % longer | **behind**, the wait is 8 % longer |
+| 32 conversations, long answers, tokens/s in all | 534.3 | 488.4 (2) | 482.5 (3) | **ahead**, 9.6 % more | **ahead**, 11.4 % more |
+| 64 conversations, long answers, tokens/s in all | 673.7 | 656.8 | 659.7 (3) | level (4), 2.6 % more | level (4), 2.3 % more |
+| Burst of 16 prompts, last first word | 3.78 s | 3.39 s (1) | 3.42 s (3) | **behind**, the wait is 11 % longer | **behind**, the wait is 12 % longer |
+| Burst of 32 prompts, last first word | 7.60 s | 6.71 s (1) | 6.86 s (3) | **behind**, the wait is 14 % longer | **behind**, the wait is 11 % longer |
+| Burst of 64 prompts, last first word | 15.46 s | 13.59 s (2) | 13.87 s (3) | **behind**, the wait is 13 % longer | **behind**, the wait is 11 % longer |
 | *not judged:* 32 conversations, short questions, median first word | 1.2 s | 0.5 s | 0.5 s | later | later |
 | *not judged:* 64 conversations, short questions, median first word | 1.7 s | 0.7 s | 0.8 s | later | later |
 
@@ -194,7 +184,7 @@ the first machine and 4,595 MB on the second at the worst moment. Under that loa
 - 64 places of 16,384 tokens were tried first and given up: 3,563 MB were left on the second machine, for 4,096 asked. With 14,336: 5,935 and 5,591 MB,
   before the three settings above.
 - vLLM with a draft head in BF16 too was played for one round only: no verdict, no figure here.
-- The lines with 1 and 8 conversations were measured in the morning, the others in the afternoon. The morning test had the other lines too, as installed
+- In the three rounds the lines with 1 and 8 conversations were measured in the morning of 28 December, the others in the afternoon. That morning test had the other lines too, as installed
   and against vLLM with FP8 caches, with the same verdicts: 523.3 and 517.9 tokens/s, bursts 3.81, 7.60 and 20.58 s.
 - In the afternoon a monitoring connection was open on the first machine: every 8 s it read a small file, during the end of the first run with 64
   places and the whole first run with 32; then another one, every 2 s, during all the runs that followed. Nothing was measured again for it: the rules
@@ -256,16 +246,15 @@ Two DGX Spark, 2026-12-28. The package was installed by its own `package/install
 - `package/faststart.sh`, `stop.sh` and the refusals of `start.sh` passed a separate test on the machines the same day.
 - `tests/server_stop_test.py` and `tests/server_words_test.py`: all checks pass.
 
-**The whole installation, from nothing.** Played a first time on 2026-12-28, on a commit that differs from this one by `.md` files only: a clone of this repository, an empty
-home folder, no account, `install.sh` without option, images built without cache.
+**The whole installation, from nothing.** Played on 2026-12-29 on commit 98aa21e5, the one tagged v0.2.0, before it was published (only `.md` files changed since): a clone of this repository, an empty
+home folder, no account, `install.sh` without option, images built without cache. **Every point passed, every step at the first try.**
 
-- 674 s for `package/install.sh`: sums of the checkpoint (already on the disk), draft head downloaded, NCCL from the wheel, engine built, runtime image from
-  `package/Dockerfile.runtime`. Ready 164 s after `package/start.sh`, 39 settings of 39 on both ranks.
+- 681 s for `package/install.sh`: sums of the checkpoint (already on the disk), draft head downloaded, NCCL from the wheel, engine built, runtime image from
+  `package/Dockerfile.runtime`. Ready 124 s after `package/start.sh`, the checkpoint having just been read in full by its checks (expect about three minutes otherwise), 39 settings of 39 on both ranks.
 - `tests/reference_test.py`: 96 answers of 96. `api_test.py`, `server_stop_test.py`, `server_words_test.py`: all checks pass. `package/stop.sh` left nothing running.
-- `deploy/`: the image built in 323 s, no library missing; the compose files are read by Docker without error.
-- **That run was refused by its own rule, on one point**: our two machines read the checkpoint in one folder shared over NFS, `fetch.sh` said so, and the test only knew of two copies.
-  The rule now asks for a proof that the folder is really shared, and that the second machine finds every sum right. This version is published only if the whole test, played
-  again on this very commit, passes.
+- `deploy/`: the image built in 311 s, no library missing; the compose files are read by Docker without error.
+- **A first run, on 2026-12-28, was refused by its own rule, on one point**: our two machines read the checkpoint in one folder shared over NFS, `fetch.sh` said so, and the test only knew of two
+  copies. The rule, changed before the second run, asks for a proof that the folder is really shared, and that the second machine finds every sum right.
 - **Not played:** a second machine with its own copy of the checkpoint (the copy by `rsync` and its check), the download of the checkpoint itself, the service started by
   docker compose, the systemd unit, `exactness_test.py` and `seeded_test.py`.
 

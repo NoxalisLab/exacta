@@ -25,52 +25,45 @@ The files, the binary and the container are named `exacta` since v0.2.0; the pro
 Status: v0.2.0 (first public release v0.1.0 on 14/12/2026). Measured on one pair of machines by the author; not yet reproduced
 by a third party. Every figure below carries its conditions.
 
-## Results against vLLM (28 December 2026, same day, same machines, one engine at a time)
+## Results against vLLM (28 and 29 December 2026, same machines, one engine at a time)
 
 **As the package installs it, qengine gives more tokens per second than vLLM with 1, 8 and 32 conversations, and fewer with 64. Set to 64 places,
-qengine and vLLM are level with 64 conversations. The first word comes later than with vLLM in every test of it below.** Three rounds in turn, same texts, vLLM with 64 places in both settings; the rows marked (1) also use a second session of vLLM:
+qengine and vLLM are level with 64 conversations. The first word comes later than with vLLM in every test of it below.** Three rounds in turn on 28 December, same texts, vLLM with 64 places in both settings; the marked rows also use two later sessions of vLLM:
 
 - *FP8 caches*: with an NVFP4 copy of the head for its drafts. It holds its caches in fewer bits than qengine, which has nothing below BF16. In the three rounds it
   was faster than the other setting, or level, on every line that has both, except 32 conversations with long answers (0.5 % less).
 - *Equal precision*: the same, with BF16 caches. The drafts of vLLM use an NVFP4 copy of the head; it only proposes: by construction the BF16 head
   checks every token (not measured here).
 
-**The option `--disable-flashinfer-autotune`, and the rows marked (1).** In the three rounds both settings of vLLM ran with this option. The [vLLM page for this model](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
-says to remove it "for the best prefill speed", that is to read prompts faster. So we measured vLLM with FP8 caches again the same evening, alone, with the same texts:
-**four runs, two with the option and two without**. By a rule written before that measure, the tables take the better number of vLLM as soon as it is
-1 % better, even where the gap is not separated from the noise between runs. Five loads change.
-Without the option vLLM is faster by 3.0 % on the burst of 32 prompts: the only gap separated from noise. The four others are **not separated from noise**: first word of
-one conversation 1.3 %, burst of 16 prompts 1.7 %, burst of 64 prompts 2.1 %, 32 long answers 1.2 %. Three loads keep their number: 1 conversation (0.8 % faster), 8 conversations
-(0.5 % faster), 64 long answers (0.5 % slower). No row goes from ahead to behind, or the other way, with these numbers or with those of the settings tried once (below); one goes from ahead to level (2). The eight pairs of numbers: [CHANGELOG.md](CHANGELOG.md).
+**The rows marked (1), (2) and (3): other settings of vLLM.** In the three rounds both settings of vLLM ran with `--disable-flashinfer-autotune`. The [vLLM page for this model](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
+says to remove it "for the best prefill speed", that is to read prompts faster, and advises other options. So we measured vLLM again, alone, with the same texts, in the evening of 28 December
+and in the morning of 29 December. By a rule written before that measure, the column with FP8 caches takes, at each load, the best of the settings of vLLM that have two runs, as soon as it gains 1 % on the setting of the three rounds,
+even where that gain is not separated from the noise between runs. That favours vLLM: no single setting gave all of these numbers. Where none gains 1 %, the number of the three rounds stays: 8 conversations and 64 long answers.
+Compared with the three rounds alone, six loads of eight change against FP8 caches, all eight at equal precision. No row goes from ahead to behind, or the other way; one goes from ahead to level (4).
 
-- **qengine was not played again that evening.** In the rows marked (1) the gap joins two sessions: the gap of the three rounds, corrected by the gap between the two settings
-  of vLLM. With the option, vLLM gave that evening what it gave in the three rounds (inside their range, widened by 1 %).
-- **The column at equal precision was measured with the option**, not without it: there the gap may be worse for qengine than written.
-- **Three other settings that vLLM advises were tried the same evening, without that option: two ran once, the third was refused. Their numbers are not in the columns of vLLM, which ask
-  for two runs.** The gaps are against the better of the two of that evening, with or without the option, load by load:
-  - *drafts drawn at random*: 1.3 % faster on 32 long answers and 1.1 % on 64; 2.3 % slower on the first word of one conversation, and 2.4 % on
-    the burst of 16 prompts, where two runs of one setting already differ by 4.8 %; within 0.6 % on the four others. A second run will settle it, and this text will be corrected if needed;
-  - *3 drafts, with graphs for prompts up to 8,192 tokens*: slower at all eight loads, by 3.4 to 8.0 %;
-  - *`--use-replayssm`*: refused by our image of vLLM as long as drafts are on: "GDN ReplaySSM does not support speculative decoding yet". Not tried without drafts.
+- (1) *Without the option*, two runs: faster by 1 % or more on: first word of one conversation 1.3 %, burst of 16 prompts 1.7 %, burst of 32 prompts 3.0 %, burst of 64 prompts 2.1 %, 32 long answers 1.2 %. Separated from the noise between runs: burst of 32 prompts.
+- (2) *Without the option, drafts drawn at random*, two runs: faster by 1 % or more on: 1 conversation 1.2 %, burst of 16 prompts 1.3 %, burst of 32 prompts 2.1 %, burst of 64 prompts 2.2 %, 32 long answers 2.3 %; slower by 1 % or more on: first word of one conversation 1.8 %. Separated from the noise between runs: 1 conversation, burst of 64 prompts and 32 long answers.
+- *3 drafts, with graphs for prompts up to 8,192 tokens*, one run: slower at all eight loads, by 3.4 to 8.0 %, than the better of the setting of the three rounds and (1). By the rule it was not played again.
+- *`--use-replayssm`*: refused by our image of vLLM as long as drafts are on: "GDN ReplaySSM does not support speculative decoding yet". Not tried without drafts.
 - NVFP4 caches, which the page advises first, were not tried: the page asks for another image of vLLM than ours.
-- (2) **With 64 places and 64 conversations we write level, not ahead.** By the rule of the three rounds qengine is ahead, 2.6 % more. Against drafts drawn at random it would be about
-  1.5 % more [calculated, one run: the 2.6 % corrected by the 1.1 % of that evening, as in the rows (1)]: too little to be called a lead before the second run. At equal precision (3.4 % more) these drafts were not measured; we write level there too.
-- **The other leads in tokens per second stay, a little smaller** against drafts drawn at random [calculated, one run; the number of the tables between brackets]:
-  52.5 % more with 1 conversation (54.6 %), 29.0 % with 8 conversations (30.0 %), 7.2 % with 32 as installed (8.6 %), 9.4 % with 32 when set to 64 places (10.8 %).
-  With 64 conversations as installed qengine stays behind: 21.7 % less (20.8 %).
+- **qengine was not played again.** In the marked rows the gap joins two sessions: the gap of the three rounds, corrected by the gap between the two settings of vLLM. So it is not exactly
+  the ratio of the two numbers shown: they are up to 1.5 points apart. The setting of the three rounds, played again, gave what it had given (inside their range, widened by 1 %).
+- (3) *Equal precision*, measured again in the morning of 29 December without the option, two runs, with 1 and 8 conversations too. At the five loads that the three rounds have too, vLLM is better than it was there, and the new number takes the place of the old one. The two columns of vLLM come from different sessions: they are not to be compared with each other.
+- (4) **With 64 places and 64 conversations we write level, not ahead**, though the rule says ahead by 2.6 %, against the setting of the three rounds. Against drafts drawn at random it is 1.8 % more
+  [calculated the same way], not separated from the noise between runs: too little to be called a lead. At equal precision these drafts were not measured; we write level there too.
 
 As installed, 32 places of 32,768 tokens:
 
 | Load | qengine, 32 places | vLLM, FP8 caches | vLLM, equal precision | qengine against FP8 caches | at equal precision |
 |---|---|---|---|---|---|
-| 1 conversation, tokens/s | 113.8 | 73.5 | not measured | **ahead**, 54.6 % more | not measured |
-| 1 conversation, first word | 0.166 s | 0.141 s (1) | not measured | **behind**, the wait is 19 % longer | not measured |
-| 8 conversations, tokens/s in all | 296.2 | 227.8 | not measured | **ahead**, 30.0 % more | not measured |
-| 32 conversations, long answers, tokens/s in all | 523.6 | 482.4 (1) | 478.9 | **ahead**, 8.6 % more | **ahead**, 9.3 % more |
-| 64 conversations, long answers, tokens/s in all | 520.0 | 656.8 | 651.5 | **behind**, 20.8 % less | **behind**, 20.2 % less |
-| Burst of 16 prompts, last first word | 3.85 s | 3.39 s (1) | 3.58 s | **behind**, the wait is 13 % longer | **behind**, the wait is 8 % longer |
-| Burst of 32 prompts, last first word | 7.66 s | 6.71 s (1) | 7.10 s | **behind**, the wait is 15 % longer | **behind**, the wait is 8 % longer |
-| Burst of 64 prompts, last first word | 20.52 s | 13.58 s (1) | 14.31 s | **behind**, the wait is 50 % longer | **behind**, the wait is 43 % longer |
+| 1 conversation, tokens/s | 113.8 | 74.3 (2) | 74.5 (3) | **ahead**, 52.7 % more | **ahead**, 52.4 % more |
+| 1 conversation, first word | 0.166 s | 0.141 s (1) | 0.140 s (3) | **behind**, the wait is 19 % longer | **behind**, the wait is 18 % longer |
+| 8 conversations, tokens/s in all | 296.2 | 227.8 | 232.1 (3) | **ahead**, 30.0 % more | **ahead**, 29.0 % more |
+| 32 conversations, long answers, tokens/s in all | 523.6 | 488.4 (2) | 482.5 (3) | **ahead**, 7.4 % more | **ahead**, 9.2 % more |
+| 64 conversations, long answers, tokens/s in all | 520.0 | 656.8 | 659.7 (3) | **behind**, 20.8 % less | **behind**, 21.0 % less |
+| Burst of 16 prompts, last first word | 3.85 s | 3.39 s (1) | 3.42 s (3) | **behind**, the wait is 13 % longer | **behind**, the wait is 14 % longer |
+| Burst of 32 prompts, last first word | 7.66 s | 6.71 s (1) | 6.86 s (3) | **behind**, the wait is 15 % longer | **behind**, the wait is 12 % longer |
+| Burst of 64 prompts, last first word | 20.52 s | 13.59 s (2) | 13.87 s (3) | **behind**, the wait is 50 % longer | **behind**, the wait is 47 % longer |
 | *not judged:* 32 conversations, short questions, median first word | 1.1 s | 0.5 s | 0.5 s | later | later |
 | *not judged:* 64 conversations, short questions, median first word | 11 s | 0.7 s | 0.8 s | later | later |
 
@@ -78,11 +71,11 @@ With 64 conversations, 32 of them wait for a place. Set to 64 places of 14,336 t
 
 | Load | qengine, 64 places | vLLM, FP8 caches | vLLM, equal precision | qengine against FP8 caches | at equal precision |
 |---|---|---|---|---|---|
-| 32 conversations, long answers, tokens/s in all | 534.3 | 482.4 (1) | 478.9 | **ahead**, 10.8 % more | **ahead**, 11.6 % more |
-| 64 conversations, long answers, tokens/s in all | 673.7 | 656.8 | 651.5 | level (2), 2.6 % more; about 1.5 % more against drafts drawn at random [calculated, one run] | level (2), 3.4 % more |
-| Burst of 16 prompts, last first word | 3.78 s | 3.39 s (1) | 3.58 s | **behind**, the wait is 11 % longer | **behind**, the wait is 6 % longer |
-| Burst of 32 prompts, last first word | 7.60 s | 6.71 s (1) | 7.10 s | **behind**, the wait is 14 % longer | **behind**, the wait is 7 % longer |
-| Burst of 64 prompts, last first word | 15.46 s | 13.58 s (1) | 14.31 s | **behind**, the wait is 13 % longer | **behind**, the wait is 8 % longer |
+| 32 conversations, long answers, tokens/s in all | 534.3 | 488.4 (2) | 482.5 (3) | **ahead**, 9.6 % more | **ahead**, 11.4 % more |
+| 64 conversations, long answers, tokens/s in all | 673.7 | 656.8 | 659.7 (3) | level (4), 2.6 % more | level (4), 2.3 % more |
+| Burst of 16 prompts, last first word | 3.78 s | 3.39 s (1) | 3.42 s (3) | **behind**, the wait is 11 % longer | **behind**, the wait is 12 % longer |
+| Burst of 32 prompts, last first word | 7.60 s | 6.71 s (1) | 6.86 s (3) | **behind**, the wait is 14 % longer | **behind**, the wait is 11 % longer |
+| Burst of 64 prompts, last first word | 15.46 s | 13.59 s (2) | 13.87 s (3) | **behind**, the wait is 13 % longer | **behind**, the wait is 11 % longer |
 | *not judged:* 32 conversations, short questions, median first word | 1.2 s | 0.5 s | 0.5 s | later | later |
 | *not judged:* 64 conversations, short questions, median first word | 1.7 s | 0.7 s | 0.8 s | later | later |
 
@@ -130,7 +123,7 @@ against 144.1 s, **MCP Forge: vLLM faster**, 104.3 s against 119.9 s.
 ## Honest limits
 
 - **The first word comes later than with vLLM** in every test of it: one conversation, and bursts of 16, 32 and 64 prompts.
-- **We do not claim to have found the best setting of vLLM.** One of those that it advises waits for a second run, and NVFP4 caches, which its page advises first, were not tried: our
+- **We do not claim to have found the best setting of vLLM.** NVFP4 caches, which its page advises first, were not tried: our
   leads in tokens per second may be smaller, and our delay on the first word larger, than written here.
 - **64 conversations as installed: slower than vLLM.** The package has 32 places; the other requests wait. With `SLOTS=64` and `MAX_CONTEXT=14336`
   qengine and vLLM are level in tokens per second, for conversations of 14,336 tokens at most; the first word still comes later.
@@ -138,7 +131,17 @@ against 144.1 s, **MCP Forge: vLLM faster**, 104.3 s against 119.9 s.
   14 ms later [calculated], and a prompt sent again word for word starts after 0.18 to 0.30 s instead of 0.06 s.
 - **Memory.** 32 places leave 4.7 to 4.9 GB available on the fuller machine at the worst moment, in two tests (32 prompts of 28,000 tokens). Nothing else may run on
   the machines. `SLOTS=4` gives the old number of places back.
-- **Cold start.** Ready after 159 to 173 s from the checkpoint; 20 to 23 s with the optional image of the weights ("Fast start").
+- **One freeze that the service does not get out of by itself.** It needs three things together: the engine freezes without exiting (a GPU call that never returns, for
+  example), no answer is in progress, and the next request does not fit in the pipe between the HTTP front and the engine (64 KiB: a prompt of about 14,000 tokens, on
+  our texts). The automatic restart after 10 minutes (`QE_STALL_SECONDS`) then never comes: `/health` still says `ok` and later requests wait behind that one. Restart by
+  hand: `package/stop.sh`, then `package/start.sh`. Found on 29 December 2026 by reading the code, shortly before this release, and reproduced with a stand-in for the
+  engine; v0.1.x has it too. No word of an answer is concerned.
+- **A stop string can be missed at the very end of an answer.** The engine gives several tokens at a time. If a string of `stop` comes in the same group as the end of
+  the answer, it stays in the text, with what follows it, and its tokens are counted; if two of them come in the same group, the first of the list wins, not the first of
+  the text. Until the next version, cut the text at the string yourself. Requests without `stop` are not concerned. Found on 29 December 2026, after this release;
+  v0.1.x has it too.
+- **Cold start.** Count about three minutes from the checkpoint. With v0.2.0 and its last candidates, the starts on our machines took from 120 s (64 places of 16,384
+  tokens) to 206 s (32 places of 32,768 tokens, the settings of the package). With the optional image of the weights: 20 to 34 s ("Fast start").
 - **Power** (v0.1.0). At comparable GPU utilisation (88-92 %), qengine draws ~55 W per GB10 against ~34 W for vLLM (nvidia-smi averages): it gets its
   speed by keeping the GPU busier.
 - **Scope.** 32 sequences at a time as installed (the sources allow 64), 32768 tokens of context per sequence as configured (the model allows more; nothing
@@ -155,7 +158,7 @@ against 144.1 s, **MCP Forge: vLLM faster**, 104.3 s against 119.9 s.
 | CUDA | CUDA toolkit 13.0 (`nvcc` V13.0.88 tested; it must accept `-arch=sm_121a`) on both nodes |
 | Packages | both nodes: `libibverbs-dev`, `g++`, `rsync`, `python3-venv`, `taskset` (util-linux), `pgrep` (procps), `ip` (iproute2). Head also: `python3-pip`, `git`, `curl`, `ssh` and `scp` (openssh-client), `ping` (iputils-ping), Docker with the NVIDIA runtime and the buildx plugin. Worker also: an SSH server. Only for [`deploy/`](deploy): `make`, the Docker Compose plugin |
 | Access | key-based SSH from the head to the worker (`ssh -o BatchMode=yes` must work) |
-| Disk | about 110 GB per node for the checkpoint, 2 GB for the draft head and the build |
+| Disk | about 114 GB (106 GiB) per node for the checkpoint, 2 GB for the draft head and the build |
 | Network | Hugging Face (checkpoint and draft head) and PyPI (NCCL wheel, `huggingface_hub`), unless you provide the files; `nvcr.io`, the Ubuntu archive and PyPI for the runtime image |
 
 ## Quickstart
@@ -288,7 +291,8 @@ page). A variable that you set wins; `QE_DEFAULTS=0` takes none of them; none ch
 
 ## Fast start (off; you turn it on)
 
-An engine that starts from the checkpoint is ready after 159 to 163 s; from an image of the weights, after 20 to 23 s (measured 2026-12-25).
+An engine that starts from the checkpoint is ready after 159 to 163 s; from an image of the weights, after 20 to 23 s (the engine alone, 2026-12-25). With the scripts
+of the package, in the test of 2026-12-28: 164 to 177 s, and 33 to 34 s from the image. All our starts from the checkpoint: 120 to 206 s ("Honest limits").
 
 ```bash
 package/stop.sh              # both machines are needed
@@ -325,7 +329,7 @@ string without one).
 | Parameter | Status |
 |---|---|
 | `messages`, `prompt`, `model`, `stream`, `stream_options.include_usage` | supported |
-| `max_tokens`, `max_completion_tokens`, `stop` | supported |
+| `max_tokens`, `max_completion_tokens`, `stop` | supported; `stop` with one known defect ("Honest limits") |
 | `temperature`, `top_p`, `top_k`, `seed` | supported; defaults from the checkpoint's `generation_config.json`; `top_k` capped at 1024; `top_p` without `top_k` considers the 1024 most likely tokens |
 | `tools` (tool calls parsed with the checkpoint's own parser), `chat_template_kwargs` (passed to the chat template, e.g. `enable_thinking`), `reasoning_content` in replies | supported |
 | `"qengine": {"drafts": K}` | extension: drafts per step for this request (1-7) |
@@ -379,7 +383,7 @@ python3 tests/seeded_test.py --url http://127.0.0.1:8010 --model qengine --out s
 `reference_test.py` sends the 24 prompts of `bench/prompts.py` greedily (400 tokens) and with fixed seeds
 (T=0.6, top_k 20, top_p 0.95, 300 tokens), one at a time and four at a time, and requires every token id
 to equal [`tests/references/`](tests/references) (recorded on 13 December 2026 and matched by every
-release up to v0.1.4; v0.2.0 matched the 36 of the 48 it was compared with, 32 and 64 requests at a time). It exits 0 only if all 96 generations match, and prints the aggregate rate of each pass.
+release; v0.2.0 also matched the 36 of the 48 it was compared with, with 32 and 64 requests at a time). It exits 0 only if all 96 generations match, and prints the aggregate rate of each pass.
 
 ## Benchmarks
 
