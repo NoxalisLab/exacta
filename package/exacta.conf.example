@@ -32,7 +32,8 @@ SYNC_MODEL=1
 # weight, several minutes of CPU), off.
 X12_CHECK=quick
 # Install directory created by install.sh (binary, NCCL copy, sources, logs), on the head and on the
-# worker. Empty WORKER_QE_DIR: same path as on the head.
+# worker. Empty WORKER_QE_DIR: same path as on the head. A folder of its own on each machine: neither this
+# checkout nor a folder that the two machines share.
 QE_DIR=CHANGE_ME
 WORKER_QE_DIR=
 # Draft head (safetensors) used to propose tokens. It changes the speed, never the output, but the
@@ -104,6 +105,7 @@ NGRAM=0
 WARMUP=1
 # Extra engine variables for both ranks, space-separated K=V (see the README for the full list).
 # To read each prompt in its own pass: "QE_COMMON_PASS=0 QE_PASS_POUR=0". Both: QE_COMMON_PASS=0 alone changes nothing.
+# To keep the words of v0.2.1 for prompts of 64 tokens or fewer: "QE_PASS_SHORT=0" (the other prompts have them anyway).
 EXTRA_ENV=
 
 # ---- fast start (off until you run faststart.sh on; see "Fast start" in the README) ------------------

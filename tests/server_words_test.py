@@ -156,6 +156,16 @@ def main():
         for w, a in (("é", "one "), ("two", "one é "), ("o", "")):
             said = {n: ask(s, text=END + "one é two", step=n, stream=False, stop=[w]) for n in (1, 2, 3, 6, 1000)}
             base.check(f"stop string {w}: the tokens before it are counted, no part of it", all(x[1] == a and x[4] == len((END + a).encode()) for x in said.values()), str(said))
+        # what is not a number, or not a text to stop at, is said: the connection was dropped without a word
+        for k, v in [("max_tokens", "ten"), ("max_tokens", [5]), ("max_tokens", float("inf")), ("max_completion_tokens", {"n": 5}), ("qengine", 7), ("qengine", {"drafts": "three"}), ("top_k", float("inf")), ("temperature", float("nan")), ("temperature", float("inf")), ("stream_options", 7), ("stop", 5), ("stop", [5])]:
+            c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=20)
+            c.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "1|1|a"}], "max_tokens": 5, k: v}))
+            try:
+                got_ = c.getresponse()
+                said = got_.status, json.loads(got_.read())["error"]["type"]
+            except (http.client.HTTPException, OSError, KeyError) as e:
+                said = repr(e)
+            base.check(f"{k} = {v}: refused with a reason", said == (400, "invalid_request_error"), str(said))
         # stop strings: where they end an answer does not depend on how the engine groups its tokens, those of its end included, nor on their order
         for w in (["two"], ["three"], ["</think"], ["five"], ["e"], ["five", "four"], ["our five", "ou"], ["five", "x"]):
             k = dict(text="one two </thi three" + END + "four five", stop=w)

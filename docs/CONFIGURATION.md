@@ -38,7 +38,7 @@ Set by the package:
 | `QE_SERVED_NAME` (front) | name of the model directory | `SERVED_NAME` | model id in the API |
 | `QE_API_KEY` (front) | empty: no authentication | from `API_KEY_FILE` | bearer key |
 
-Other variables of the HTTP front: `QE_MAX_QUEUE` (64; waiting requests before HTTP 503),
+Other variables of the HTTP front: `QE_MAX_QUEUE` (64; requests running or waiting before HTTP 503),
 `QE_DEFAULT_MAX_TOKENS` (4096), `QE_STALL_SECONDS` (600; no engine output for this long during a
 request that is written or waits for its answer: the front exits so that the supervisor restarts both
 ranks), `QE_AUTO_SEED` (1: a sampled
@@ -60,19 +60,20 @@ empty. The bare binary reads `QE_*` only.
 
 ## Settings that `serve` takes by itself (since v0.2.0)
 
-With Qwen4-35B-A3B on two machines, two places or more and prompts read in v14 (`QE_V15` off), `exacta serve` starts with the 39 values below.
+With Qwen4-35B-A3B on two machines, two places or more and prompts read in v14 (`QE_V15` off), `exacta serve` starts with the 40 values below.
 A variable that is present in the environment wins, even empty. **`QE_DEFAULTS=0` takes none of them**: the engine is then the one of the other
 tables of this page, whose "Default" columns give the value without these settings. Another model, one machine or one place: none is taken, and the
 starting prices stay those of the sources. A value that cannot work with the other options of the site is given up and said at start
-(`the setting of 0.2.0 is not possible here`). None changes a word of an answer.
+(`the setting of 0.2.2 is not possible here`). None changes a word of an answer, but `QE_PASS_SHORT` (new in 0.2.2): it changes the answers to prompts of 64 tokens or fewer.
 
-| Variable | Value in 0.2.0 | Before | What it does, what was measured |
+| Variable | Value in 0.2.2 | Before | What it does, what was measured |
 |---|---|---|---|
 | `QE_LAZY_WIDE`, `QE_ROUTER_SPLIT`, `QE_MTP_HEAD1`, `QE_PF_STRIPES`, `QE_PLE_TILES`, `QE_PLE_HALF`, `QE_MTP_HALF`, `QE_PF_SEGS`, `QE_PF_TOPK2`, `QE_PACK_SHORT_ROWS`, `QE_RX_SPLIT` | 1; 512 for `QE_PACK_SHORT_ROWS` | 0; 160 | faster bursts and long answers; measured together, never one by one |
 | `QE_ROW_COST` | `16:82.5,32:94.7,48:250,64:119,96:142,112:160,128:166,144:201,192:230` | `32:94.7,64:119,96:153,128:192,192:286` | used by `QE_ROW_POLICY=9`; starting prices only, the engine then learns its own |
 | `QE_RDMA_RAILS`, `QE_RDMA_RAILS_MIN` | 2, 64 | 1, 64 | the two functions of the network card carry one packet together: 4.35 ms less per step with 64 conversations and 64 places. A machine with one function of the card keeps one and says it |
 | `QE_SERIES_MAX`, `QE_SERIES_SPLIT`, `QE_DECIDE_END` | 2, 1, 2 | 0, 0, 0 | answers no longer freeze behind long questions, for 2 % more total time with 32 agents. Taken together or not at all: one of them in the environment, or `QE_JOIN_END`, `QE_SRPT`, `QE_PREEMPT_PREFILL`, and the group is the site's |
 | `QE_COMMON_PASS`, `QE_PASS_POUR`, `QE_PASS_JOIN_SHORT` | 1 | 0 | several prompts are read in one pass, the end of a long one with the next ones. To read each prompt in its own pass, set both `QE_COMMON_PASS=0` and `QE_PASS_POUR=0`: the first alone changes nothing, `QE_PASS_POUR=1` turns the common pass on again |
+| `QE_PASS_SHORT` | 64 | 0 (up to 0.2.1) | **Changes words.** Whole prompts of 1 to 64 tokens, chat template included, are computed as prompts of 65 to 128 tokens are, so that up to 64 of them share one pass. The answer does not depend on the neighbours nor on the number given here (1 to 64): alone or in a group, the same words, but other words than up to 0.2.1. Prompts of 65 tokens and more, and the next turns read from a kept state, keep their words. Measured: 64 conversations +5.1 % tokens per second, last first word of 64 short prompts 3.36 -> 1.28 s, 32 conversations +3.9 %, a short prompt alone 151 -> 145 ms; no gain on bursts of longer prompts. Quality on 1,400 prompts, against the same model in FP32: mean distance +0.1 % [-1.7 ; +2.0], same first choice 96.14 % of the time (96.25 % before). 0: the words of 0.2.1. It needs `QE_COMMON_PASS`: given up when `QE_COMMON_PASS=0 QE_PASS_POUR=0` |
 | `QE_SEL_FILTER`, `QE_ROW_PAD`, `QE_GDN_DEFER`, `QE_HC_PARTS`, `QE_MOE_PLAN` | 1, 32, 4, 1, 2 | 0 | shorter steps when many answers run together, same bits |
 | `QE_PF_HC_TAIL`, `QE_PF_EPI`, `QE_PF_REC_FILL`, `QE_PF_FOLD_ALL` | 2, 1, 1, 1 | 0 | shorter passes of prompts, same bits |
 | `QE_PF_ATT_AHEAD`, `QE_PF_ATT_PART`, `QE_PF_HEAVY`, `QE_PF_HEAVY_MIN` | 1, 2, 1, 1024 | 0 | faster attention while prompts are read, same bits |

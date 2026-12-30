@@ -9,6 +9,10 @@
 //   - then its tail of 129..1023 rows, planned on that tail's own row count.
 // QE_PASS_JOIN_SHORT can append 65..128 rows after admission. Up to 64 rows always run outside.
 // Tails whose plans give the same launch in every respect (pass_class) may share one launch.
+// QE_PASS_SHORT=N: whole prompts of 1 to 128 tokens join too, at most N in a pass. Those of 1 to 64 tokens are then planned on
+// 128 rows wherever they are read, alone or not: the kernels and K ranges of a prompt of 65 to 128 tokens. They depend neither on
+// the neighbours nor on the number of rows of the launch. Other words than without the option, for these prompts only: the short
+// tail of a longer prompt keeps its own.
 // ---------------------------------------------------------------------------------------------
 #pragma once
 #include <algorithm>
@@ -19,7 +23,14 @@ constexpr int PASS_BLOCK = 1024;     // rows of a full block (IDX_R groups and p
 constexpr int PASS_SHORT = 128;      // longest tail ignored for admission
 constexpr int PASS_ROWS = 7168;      // rows of one pass: 8192 rows of scratch less the reserve
 constexpr int PASS_RESERVE = 1024;   // rows of S and xn left free in front, written by each member's MTP rows and short tail
-constexpr int PASS_ENTRIES = 16;
+constexpr int PASS_ENTRIES = 16;     // launches of one pass, and pieces of a pass without the whole short prompts
+constexpr int PASS_SEGMENTS = 64;    // pieces of a pass, the whole short prompts included: sequences of one step (BMAX, kernels.cuh)
+constexpr int PASS_SHORT_FILL = PASS_BLOCK - PASS_SHORT;  // a launch of whole short prompts that is left for another one holds at least this
+static int g_pass_shorts = 0;        // QE_PASS_SHORT
+static inline bool pass_brief(int start, int len) { return g_pass_shorts && !start && len > 0 && len <= PASS_SHORT; }
+// Rows that choose the kernels of a prompt read from its first token, when they are not its own: 0, or 128.
+static inline int short_plan(int start, int len) { return pass_brief(start, len) && len <= 64 ? PASS_SHORT : 0; }
+static inline int short_blocks(int rows) { return rows ? (rows - 1) / PASS_SHORT_FILL + 1 : 0; }  // launches that whole short prompts of that many rows need at most
 
 // Two row counts above 64 with the same class launch the same kernel with the same K slices for every matrix:
 // the grids count tiles of 128 rows. 512 is also a class limit: the fused epilogue starts there for K <= 256.
@@ -41,7 +52,10 @@ struct PassTable {
     std::vector<PassBlock> blocks;   // full blocks are blocks [0, full / 1024)
     std::vector<int> cut;            // per block: slot whose recurrent state must be copied after it, or -1
     int full = 0, rows = 0;
+    int shorts = 0, short_rows = 0;  // whole short prompts (QE_PASS_SHORT)
 
+    int used() const { return (int)entries.size() - shorts + short_blocks(short_rows); }  // of PASS_ENTRIES
+    int spare() const { return std::min(PASS_ENTRIES - used(), PASS_SEGMENTS - (int)entries.size()); }  // pieces that can still be added
     bool is_full(int b) const { return blocks[b].row < full; }
     // physical row of token `pos` of a member, -1 if that token is not computed by this pass
     int row_of(int member, int pos) const {
@@ -53,6 +67,7 @@ struct PassTable {
         auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; h ^= h >> 29; };
         if (join_short) mix(1);
         if (whole) mix(whole);
+        if (g_pass_shorts) mix(g_pass_shorts + 0x5307);
         for (const auto& m : members) { mix(m.slot); mix(m.start); mix(m.len); }
         for (const auto& e : entries) { mix(e.row); mix(e.rows); mix(e.slot); mix(e.pos); mix(e.plan); }
         for (const auto& b : blocks) { mix(b.row); mix(b.rows); mix(b.plan); }
@@ -68,7 +83,7 @@ static inline PassShape pass_shape(int start, int len) {
     if (start < 0 || start % PASS_BLOCK || len <= start) return s;
     const int n = len - start;
     s.full = n / PASS_BLOCK * PASS_BLOCK;
-    s.tail = n % PASS_BLOCK > PASS_SHORT ? n % PASS_BLOCK : 0;
+    s.tail = n % PASS_BLOCK > PASS_SHORT || pass_brief(start, len) ? n % PASS_BLOCK : 0;
     return s;
 }
 
@@ -84,7 +99,9 @@ static inline PassTable pass_build(const std::vector<PassMember>& members, bool 
         for (int r = 0; r < s.full; r += PASS_BLOCK, ++k)
             t.entries.push_back({t.full + r, PASS_BLOCK, m.slot, i, k, m.start + r, PASS_BLOCK});
         t.full += s.full;
-        if (s.tail) tails.push_back({0, s.tail, m.slot, i, k, m.start + s.full, s.tail});
+        const int plan = short_plan(m.start, m.len);
+        if (s.tail) tails.push_back({0, s.tail, m.slot, i, k, m.start + s.full, plan ? plan : s.tail});
+        if (pass_brief(m.start, m.len)) { ++t.shorts; t.short_rows += s.tail; }
     }
     t.rows = t.full;
     // neighbours of one class: the order of the tails is free (each row has its own k chain)
@@ -100,7 +117,7 @@ static inline PassTable pass_build(const std::vector<PassMember>& members, bool 
         t.blocks.push_back({e.row, e.rows, e.plan, i, 1});
     }
     // Append only after packing. Keep physical T too: sharing class 0 crosses the PF_STORE threshold.
-    if (join_room) for (int i = 0; i < (int)members.size() && t.entries.size() < PASS_ENTRIES; ++i) {
+    if (join_room) for (int i = 0; i < (int)members.size() && t.spare() > 0; ++i) {
         const auto& m = members[i];
         const int n = m.len - m.start, tail = n % PASS_BLOCK;
         if (n < PASS_BLOCK || tail <= 64 || tail > PASS_SHORT || t.rows + tail > join_room) continue;
@@ -122,19 +139,26 @@ static inline PassTable pass_build(const std::vector<PassMember>& members, bool 
 
 // Checked before every pass, without using the code above: nullptr, or what is wrong.
 static inline const char* pass_verify(const PassTable& t, int join_room = 0, int whole = 0) {
-    if (t.entries.empty() || t.rows > PASS_ROWS || (int)t.entries.size() > PASS_ENTRIES) return "size";
+    auto brief = [](const PassMember& m) { return g_pass_shorts && m.start == 0 && m.len >= 1 && m.len <= 128; };
+    int shorts = 0, launched = 0;
+    for (const auto& m : t.members) shorts += brief(m);
+    for (const auto& b : t.blocks) launched += (size_t)b.first < t.entries.size() && (size_t)t.entries[b.first].member < t.members.size() && brief(t.members[t.entries[b.first].member]);
+    if (t.entries.empty() || t.rows > PASS_ROWS || (int)t.entries.size() - shorts > PASS_ENTRIES || shorts > g_pass_shorts || t.entries.size() > 64 || t.blocks.size() > 16) return "size";
     int row = 0;
     bool tails = false;
     std::vector<int> next(t.members.size()), pieces(t.members.size());
-    int left = join_room, base = 0, full = 0;
+    int left = join_room, base = 0, full = 0, packed = 0;
     for (size_t i = 0; i < t.members.size(); ++i) {
         const auto& m = t.members[i];
         next[i] = m.start;
         const int n = m.len - m.start, r = n % 1024;
         full += n / 1024 * 1024;
+        if (brief(m)) { left -= n; packed += n; continue; }
         left -= n - (r <= 128 ? r : 0);
         base += n / 1024 + (r > 128);
     }
+    const int spare = packed ? (packed + 895) / 896 : 0;  // launches kept for the whole short prompts
+    if (launched > spare) return "launches of short prompts";
     if (full != t.full || t.cut.size() != t.blocks.size() || (join_room && left < 0)) return "capacity";
     for (const auto& e : t.entries) {
         if ((size_t)e.member >= t.members.size()) return "member";
@@ -144,16 +168,17 @@ static inline const char* pass_verify(const PassTable& t, int join_room = 0, int
         if (e.rows == 1024) { if (tails) return "full block after a tail"; if (e.plan != 1024 || e.pos % 1024) return "plan of a full block"; }
         else {
             tails = true;
-            if (e.rows <= 64 || e.rows > 1023 || e.pos % 1024 || e.plan != e.rows || e.pos + e.rows != m.len) return "tail";
+            if (brief(m)) { if (e.pos || e.rows != m.len || e.plan != (m.len <= 64 ? 128 : m.len)) return "whole short prompt"; }
+            else if (e.rows <= 64 || e.rows > 1023 || e.pos % 1024 || e.plan != e.rows || e.pos + e.rows != m.len) return "tail";
         }
         row += e.rows; next[e.member] += e.rows;
     }
     for (size_t i = 0; i < t.members.size(); ++i) {
         const auto& m = t.members[i];
         const int n = m.len - m.start, r = n % 1024;
-        int outside = r <= 128 ? r : 0;
-        if (n >= 1024 && outside > 64 && outside <= left && base < PASS_ENTRIES) {
-            if (base >= (int)t.entries.size() || t.entries[base++].member != (int)i) return "short order";
+        int outside = r <= 128 && !brief(m) ? r : 0;
+        if (n >= 1024 && outside > 64 && outside <= left && base + spare < PASS_ENTRIES && base + shorts < 64) {
+            if (base + shorts >= (int)t.entries.size() || t.entries[shorts + base++].member != (int)i) return "short order";
             left -= outside; outside = 0;
         }
         if (whole && i + 1 == t.members.size() && (m.len >= whole || m.len % 1024)) return "split";
@@ -169,12 +194,16 @@ static inline const char* pass_verify(const PassTable& t, int join_room = 0, int
         const int len = whole && first.member + 1 == (int)t.members.size() ? whole : t.members[first.member].len;
         const bool save = first.rows == 1024 && end == (len - 1) / 1024 * 1024 && next[first.member] > end;
         if (t.cut[k] != (save ? first.slot : -1)) return "boundary copy";
-        if (first.rows <= 128 && (b.count != 1 || b.plan != first.rows)) return "short launch";
+        const bool whole_short = brief(t.members[first.member]);
+        if (whole_short && b.rows >= 1024) return "short launch of a full block";
+        if (b.plan <= 64) return "small kernels";
+        if (first.rows <= 128 && !whole_short && (b.count != 1 || b.plan != first.rows)) return "short launch";
         int n = 0;
         for (int i = 0; i < b.count; ++i) {
             const auto& e = t.entries[at++];
             n += e.rows;
             if ((e.rows == 1024) != (b.rows == 1024)) return "full block merged";
+            if (e.rows <= 128 && brief(t.members[e.member]) != whole_short) return "short tail merged with a whole prompt";
             if ((e.plan + 127) / 128 != (b.plan + 127) / 128 || (e.plan >= 512) != (b.plan >= 512)) return "plan of a shared launch";
         }
         if (n != b.rows || n > 1024) return "rows of a block";
@@ -191,14 +220,21 @@ static inline const char* pass_verify(const PassTable& t, int join_room = 0, int
 //   - before the median request: no more passes than needed, of about equal width in rows, the last one ending on it;
 //   - after it: fill to capacity.
 // ---------------------------------------------------------------------------------------------
-struct PassItem { int rows = 0, entries = 0; bool ok = false; };
+struct PassItem { int rows = 0, entries = 0; bool ok = false, brief = false; };  // brief: a whole short prompt, entries = 0 (it shares launches)
+struct PassLoad {
+    int rows = 0, entries = 0, shorts = 0, short_rows = 0;
+    void add(const PassItem& w) { rows += w.rows; entries += w.entries; if (w.brief) { ++shorts; short_rows += w.rows; } }
+    bool fits(int cap, int most) const { return rows <= cap && entries + short_blocks(short_rows) <= most && entries + shorts <= PASS_SEGMENTS && shorts <= g_pass_shorts; }
+};
 static inline PassItem pass_item(int start, int len, int room) {
     const PassShape s = pass_shape(start, len);
+    if (pass_brief(start, len)) return {s.rows(), 0, s.rows() <= room, true};
     return {s.rows(), s.entries(), s.rows() > 0 && s.rows() <= room && s.entries() <= PASS_ENTRIES};
 }
 static inline int pass_fill(const std::vector<PassItem>& w, int from, int to, int cap, int most) {  // first index not taken
-    int rows = 0, n = 0, j = from;
-    for (; j < to && w[j].ok && rows + w[j].rows <= cap && n + w[j].entries <= most; ++j) { rows += w[j].rows; n += w[j].entries; }
+    PassLoad load;
+    int j = from;
+    for (; j < to && w[j].ok; ++j) { load.add(w[j]); if (!load.fits(cap, most)) break; }
     return j;
 }
 static inline int pass_count(const std::vector<PassItem>& w, int from, int to, int cap, int most) {
@@ -240,21 +276,22 @@ static inline int pass_plan(std::vector<PassMember>& who, const std::vector<Pass
         if (!resume) return n;
         // Bring the following group only if it fits intact.
         const int end = 1 + pass_take({w.begin()+1, w.end()}, middle-1, median, room);
-        int rows = 0, entries = 0;
+        PassLoad load;
         for (int j = 0; j < end; ++j) {
             const int r = (who[j].len - who[j].start) % PASS_BLOCK;
-            const bool extra = join && r > 64 && r <= PASS_SHORT;
-            rows += w[j].rows + (extra ? r : 0);
-            entries += w[j].entries + extra;
+            const bool extra = join && !w[j].brief && r > 64 && r <= PASS_SHORT;
+            load.add(w[j]);
+            load.rows += extra ? r : 0;
+            load.entries += extra;
         }
-        return rows <= room && entries <= PASS_ENTRIES ? end : n;
+        return load.fits(room, PASS_ENTRIES) ? end : n;
     }
     if (w[n].rows <= room) return n;
     int rows = room, entries = PASS_ENTRIES;
     if (n) {
         const auto t = pass_build({who.begin(), who.begin() + n}, true, join);
         rows -= t.rows;
-        entries -= (int)t.entries.size();
+        entries = t.spare();
     }
     const int take = std::min(rows / PASS_BLOCK, entries) * PASS_BLOCK;
     if (!take) return n;

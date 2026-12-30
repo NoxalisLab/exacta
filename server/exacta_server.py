@@ -21,7 +21,7 @@ Environment:
   QE_HOST, QE_PORT  listen address (default 127.0.0.1:8000)
   QE_SERVED_NAME    model name reported by /v1/models (default: the directory name)
   QE_API_KEY        if set, requests must send "Authorization: Bearer <key>"
-  QE_MAX_QUEUE      waiting requests before 503 (default 64)
+  QE_MAX_QUEUE      requests running or waiting before 503 (default 64)
   QE_SRPT           1 exposes the queue to rank 0 for shortest remaining prefill first (batched only)
   QE_PREEMPT_PREFILL 1 enables shortest-first interleaving and exposes the same bounded queue
   QE_DEFAULT_MAX_TOKENS  when the request gives none (default 4096)
@@ -342,22 +342,27 @@ class Starts:
     conversation, useless to another one that has the same instructions and tools before its own words. So the part they share is sent first, as a
     request of its own for one token that nobody gets: its state is kept where it ends, and all that begin so go on from there. A state has the bits
     of a reading from the start: whatever is supposed here, no answer changes. What the engine still holds is only supposed (it drops the oldest
-    states): the cached tokens that it reports with every answer correct that."""
+    states): the cached tokens that it reports with every answer correct that. A group that comes back all at once would be read whole before the
+    first of these answers: so the server follows the engine's table as well as it can, and a beginning that is no longer in it is asked for again.
+    Where the engine still had it, that costs the few tokens behind it."""
     UNIT, REST, MOST = 1024, 129, 1 << 16  # REST: tokens sent behind the last multiple, enough to join a pass; MOST: beginnings remembered
     TAIL = 8   # last tokens of a prompt that the next turn of its conversation may write otherwise (the marks of an answer that begins)
     AHEAD = 4  # units that a prompt must save to ask although it only goes on from an earlier one, too long to have left a state
     TRIES, PAUSE = 3, 600  # after so many beginnings in a row that did not serve even the prompt behind them, none for so many seconds
 
-    def __init__(self, least, longest):
+    def __init__(self, least, longest, room=0):
         self.least, self.longest = -(-least // self.UNIT), longest // self.UNIT  # in units: worth a request of its own, and the longest state kept
+        self.room = room  # states that the engine keeps (0: not known, the table is not followed)
         self.lock = threading.Lock()
         self.reset()
 
     def reset(self):  # a new engine holds nothing
         with self.lock:
             # digest of the first 1,024 k + 1 tokens of a prompt: whether the engine holds that state, what the last prompt that ended there had
-            # behind it (bytes, digest), until another one goes further, and the number of the last prompt that has said something of that state
+            # behind it (bytes, digest), until another one goes further, the number of the last prompt that has said something of that state, and
+            # whether it was read for a group
             self.held = collections.OrderedDict()
+            self.table = collections.OrderedDict()  # the states that the engine should have, the last used at the end. What falls out of it is only taken for gone if it was read for a group
             self.number = self.missed = 0
             self.until = 0.0  # nothing is asked for before this time
 
@@ -373,6 +378,17 @@ class Starts:
             out.append(h.digest())
             at = end
         return out, b
+
+    def use(self, d):
+        """The engine uses or keeps this state: it is the last one that it would drop."""
+        if self.room:
+            self.table[d] = None
+            self.table.move_to_end(d)
+            while len(self.table) > self.room:
+                d = self.table.popitem(last=False)[0]
+                x = self.held.get(d)
+                if x and x[3]:  # it was read for a group: gone, whatever an answer to an earlier prompt says later
+                    self.held[d] = False, x[1], self.number, True
 
     def own(self, b, k, size=None):
         """What a prompt has behind its multiple k, all but its last tokens, or no more than `size` bytes."""
@@ -391,14 +407,22 @@ class Starts:
             has = max((k for k, x in enumerate(now[:self.longest], 1) if x and x[0]), default=0)
             seen = max((k for k, x in enumerate(now, 1) if x), default=0)  # by an earlier prompt, whether held or not
             common = min(seen, self.longest)
-            ask = has + self.least <= common < len(keys) and time.monotonic() >= self.until
+            ask = group = has + self.least <= common < len(keys) and time.monotonic() >= self.until
             if ask and now[seen - 1][1] and self.own(b, seen, now[seen - 1][1][0]) == now[seen - 1][1]:
-                ask = has + self.AHEAD <= common and not crowded  # the end of a prompt that left its state is held: this one was too long
+                ask, group = has + self.AHEAD <= common and not crowded, False  # the end of a prompt that left its state is held: this one was too long
             for k, d in enumerate(keys, 1):
-                held, _, by = self.held.pop(d, (False, None, 0))
+                held, _, by, shared = self.held.pop(d, (False, None, 0, False))
                 if ask and k == common or k == len(keys) <= self.longest:
                     held, by = True, self.number
-                self.held[d] = held, self.own(b, k) if k == len(keys) else None, by
+                self.held[d] = held, self.own(b, k) if k == len(keys) else None, by, shared or group and k == common
+            if has:
+                self.use(keys[has - 1])
+                if has < len(keys) <= self.longest and not now[has - 1][3]:
+                    self.table.pop(keys[has - 1], None)  # a conversation has outgrown it: a full table drops it first
+            if ask:
+                self.use(keys[common - 1])
+            if 0 < len(keys) <= self.longest:
+                self.use(keys[-1])
             while len(self.held) > self.MOST:
                 self.held.popitem(last=False)
             return (common * self.UNIT + self.REST, common, self.number) if ask else (0, has, self.number)
@@ -415,12 +439,15 @@ class Starts:
                 self.missed, self.until = 0, time.monotonic() + self.PAUSE
             for k, d in enumerate(keys, 1):
                 if d in self.held:
-                    held, own, by = self.held[d]
+                    held, own, by, shared = self.held[d]
                     if by <= number and (k == cached // self.UNIT or k == len(keys) <= self.longest):
                         held, by = True, number
+                        if shared and k == cached // self.UNIT and d not in self.table:
+                            self.use(d)
                     elif by <= number and cached // self.UNIT < k <= start:
                         held, by = False, number
-                    self.held[d] = held, own, by
+                        self.table.pop(d, None)
+                    self.held[d] = held, own, by, shared
             return pause
 
 
@@ -451,7 +478,8 @@ class Engine:
         self.started = 0                      # tickets already handed to the engine
         self.active = 0                       # generations running in the engine
         self.turn = threading.Condition()
-        self.waiting = 0                      # requests admitted by the HTTP layer (running or queued)
+        self.waiting = 0                      # places taken among MAX_QUEUE: requests running or queued (Handler._free)
+        self.untold = 0                       # requests admitted whose client has not had its last bytes yet
         self.waiting_lock = threading.Lock()
         self.quit = set()                     # tickets whose client left before their turn
         self.queues = {}                      # request id -> list of events + condition
@@ -594,7 +622,8 @@ class Engine:
                 off = [n for n in ("QE_PREFIX_CACHE", "QE_PREFIX_ENTRIES") if os.getenv(n, "").strip() == "0"]
                 if int(COMMON_START) and not off and len(parts) > 2:  # else one request at a time, without kept states
                     kept = int(os.getenv("QE_PREFIX_LEN") or (8192 if os.getenv("QE_DEFAULTS") == "0" else 14336))  # as the engine
-                    self.starts = Starts(int(COMMON_START), kept)
+                    room = os.getenv("QE_PREFIX_ENTRIES", "").strip()
+                    self.starts = Starts(int(COMMON_START), kept, int(room) if room.isdecimal() else 32)  # as the engine
                     self.behind = True  # a prompt also waits for the beginning that goes before it
                 self.progress = time.monotonic()
                 self.ready.set()
@@ -625,7 +654,7 @@ class Engine:
             self.turn.notify_all()
         log("engine exited, code", self.p.wait())
         end = time.monotonic() + TELL_S
-        while self.waiting and time.monotonic() < end:
+        while self.untold and time.monotonic() < end:
             time.sleep(.01)
         os._exit(0 if self.asked else 1)  # the supervisor restarts the whole service
 
@@ -1036,6 +1065,7 @@ TOKENISING = threading.Lock()  # used with QE_ANNOUNCE_MS only
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     connected = 0
+    placed = False  # this request holds one of the MAX_QUEUE places
 
     def setup(self):
         if TRACE:
@@ -1165,12 +1195,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, f"bad request: {e}")
         if TRACE:
             Way.mark("ids")
-        max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
+        if not isinstance(stops, list) or not all(isinstance(x, str) for x in stops):
+            return self._err(400, "stop must be a string or a list of strings")
         stream = bool(body.get("stream"))
-        drafts = int((body.get("qengine") or {}).get("drafts", DRAFTS))  # MTP drafts per step (1..7); output unchanged
+        if not isinstance(body.get("stream_options") or {}, dict):  # read once the answer has begun: too late to refuse it there
+            return self._err(400, "stream_options must be an object")
+        try:
+            max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX)
+            drafts = int((body.get("qengine") or {}).get("drafts", DRAFTS))  # MTP drafts per step (1..7); output unchanged
+        except (AttributeError, OverflowError, TypeError, ValueError):
+            return self._err(400, "max_tokens, max_completion_tokens and qengine.drafts must be numbers")
         if not 1 <= drafts <= 7:
             return self._err(400, "qengine.drafts must be 1..7")
         body["_drafts"] = drafts
@@ -1184,21 +1221,39 @@ class Handler(BaseHTTPRequestHandler):
                 seed, seed_src = auto_seed(ids, temp, top_p, top_k if top_k > 0 else 0, max_new, stops), "auto"
             else:
                 seed, seed_src = int.from_bytes(os.urandom(6), "little"), "random"
-        except (TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             return self._err(400, "bad sampling parameters")
-        if temp < 0 or not 0 < top_p <= 1 or not 0 <= seed < 1 << 64:
+        if not 0 <= temp < float("inf") or not 0 < top_p <= 1 or not 0 <= seed < 1 << 64:
             return self._err(400, "bad sampling parameters")
         body["_seed"] = {"seed": seed, "seed_source": seed_src}
         body["_sampling"] = (temp, top_k if top_k > 0 else 0, top_p, seed)
         with engine.waiting_lock:
-            if engine.waiting >= MAX_QUEUE:
-                return self._err(503, "server busy", "unavailable")
-            engine.waiting += 1
+            self.placed = engine.waiting < MAX_QUEUE
+            engine.waiting += self.placed
+            engine.untold += self.placed
+        if not self.placed:  # said without the lock: the others give their place back meanwhile
+            return self._err(503, "server busy", "unavailable")
         try:
             self._complete(chat, ids, max_new, stops, stream, body, rid)
         finally:
+            self._free()
+            with engine.waiting_lock:
+                engine.untold -= 1
+
+    def _free(self):
+        """Gives the place among MAX_QUEUE back, once."""
+        if self.placed:
+            self.placed = False
             with engine.waiting_lock:
                 engine.waiting -= 1
+
+    def _run(self, *a):
+        """run(), then the place is free: the engine is done with this request, and its client has not been told yet that the answer ends.
+        Given back after the last bytes, the place could still be taken when this client's next request came: 503, though nobody waited."""
+        try:
+            return run(*a)
+        finally:
+            self._free()
 
     def _gone(self):
         """The client has closed its end, whatever it sent before that: nobody will read the answer. Never waits."""
@@ -1215,7 +1270,7 @@ class Handler(BaseHTTPRequestHandler):
         obj = "chat.completion" if chat else "text_completion"
         if not stream:
             try:
-                text, finish, n, timing = run(ids, max_new, stops, lambda _: None, body["_drafts"], body["_sampling"], rid, bool(body.get("ignore_eos")), self._gone)
+                text, finish, n, timing = self._run(ids, max_new, stops, lambda _: None, body["_drafts"], body["_sampling"], rid, bool(body.get("ignore_eos")), self._gone)
             except ValueError as e:
                 return self._err(400, str(e))
             except Interrupted:
@@ -1301,7 +1356,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if chat:
                 chunk(delta={"role": "assistant", "content": ""})
-            text, finish, n, timing = run(ids, max_new, stops, on_text, body["_drafts"], body["_sampling"], rid, bool(body.get("ignore_eos")), self._gone)
+            text, finish, n, timing = self._run(ids, max_new, stops, on_text, body["_drafts"], body["_sampling"], rid, bool(body.get("ignore_eos")), self._gone)
             if tools:
                 msg = assistant_message(text, None if timing.get("stop_string") else timing["ids"], ids)
                 if msg.get("reasoning_content"):

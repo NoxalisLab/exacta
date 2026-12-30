@@ -10,7 +10,7 @@
 //   in : GEN <id> <max_new> <K> <temperature> <top_k> <top_p> <seed> <n> <tok_1> ... <tok_n>
 //        start a generation (one at a time); temperature 0 = greedy
 //        CANCEL <id>                                           stop it after the current step
-//        PING                                                  -> PONG
+//        PING                                                  -> PONG. An id may be used again once its answer has ended; before that, the second GEN gets "ERR - ..." and is not read
 //        SOON <id> / GONE <id>                                 only if READY carries SOON (QE_ANNOUNCE_MS, intake.cuh)
 //   out: READY <max_context> [<sequences> [SOON]]              once, when the model is loaded
 //        TOK <id> <tok> ...                                    new tokens, after every step
@@ -466,6 +466,30 @@ static unsigned long long pour_cut, pour_checked, pour_words;
 static long long pour_saved;
 static bool pour_applied;
 static int g_pass_join_short = tail_option("QE_PASS_JOIN_SHORT", 0, 0, 1);
+// QE_PASS_SHORT=N (default 0, up to 64; needs QE_COMMON_PASS): whole prompts of 1 to 64 tokens take the kernels of a prompt of 65 to 128,
+// always, and up to N whole prompts of 1 to 128 tokens share a common pass (prompt_pass.cuh). N changes no word, only the passes.
+// QE_PASS_SHORT_FAULT (with QE_COMMON_PASS=2), errors that the comparison of a member with the same prompt alone must see: 1 the prompt
+// read alone keeps its own row count, 2 the last mixer of a member of a pass does. The same comparison reads the prompt a third time, with
+// other tokens behind it, 65 to 128 in all, as if the option were off: the rows and the logits of the prompt must be those too.
+static const bool pass_shorts_read = (g_pass_shorts = tail_option("QE_PASS_SHORT", 0, 0, 64), true);
+static const int brief_fault = tail_option("QE_PASS_SHORT_FAULT", 0, 0, 2);
+struct BriefRuns { unsigned long long passes = 0, grouped = 0, alone = 0, compared = 0, natural = 0; int most = 0, rows = 0; bool applied = false, on = false; };  // passes that hold such prompts; prompts of 1 to 64 tokens in one, or read alone; compared; the largest number in a pass, and their rows
+static BriefRuns g_brief_run;
+static const char* pass_short_refused(int most, int common) {
+    if (brief_fault && (!most || common != 2)) return "QE_PASS_SHORT_FAULT needs QE_PASS_SHORT and QE_COMMON_PASS=2";
+    return most && !common ? "QE_PASS_SHORT needs QE_COMMON_PASS" : nullptr;
+}
+static int pass_short_end() {
+    const auto& r = g_brief_run;
+    if (g_pass_shorts || r.on) fprintf(stderr, "rank %d QE_PASS_SHORT=%d passes=%llu most=%d rows=%d of 1 to 64 tokens: grouped=%llu alone=%llu compared=%llu with_longer=%llu\n", g_rank, g_pass_shorts, r.passes, r.most, r.rows, r.grouped, r.alone, r.compared, r.natural);
+    return check_end(g_rank, "PASS_SHORT", g_common_pass == 2 && r.on, r.compared, r.compared == r.grouped && r.natural == r.grouped ? "" : "grouped prompts", brief_fault, r.applied);
+}
+struct ShortPlan {  // the kernels of a whole short prompt, for the target only
+    int saved = x12::tail_plan;
+    explicit ShortPlan(int plan) { if (plan) x12::tail_plan = plan; }
+    ShortPlan(const ShortPlan&) = delete;
+    ~ShortPlan() { x12::tail_plan = saved; }
+};
 static const int g_common_fault = getenv("QE_COMMON_FAULT") ? atoi(getenv("QE_COMMON_FAULT")) : 0;  // with 2 only: errors the check must see
 // QE_HOLD_MS (rank 0, default 0 = off): while other sequences decode, prompts that resume a cached prefix wait up to
 // this long, or until QE_HOLD_N of them wait, and then leave in one common pass.
@@ -551,6 +575,8 @@ static int prefill_prompt(const Model& m, State& state, Scratch& s, const std::v
     if (!start && (!pack || pack->parts[pack->i].slot < 0)) reset_state(state);
     const int L = (int)prompt.size();
     Scratch& ps = g_pf ? *g_pf : s;
+    const int brief = short_plan(start, L);  // g_hidden_tap: the replay of common_check
+    g_brief_run.on |= g_pass_shorts != 0;
     const int CH = g_sat_mtp && !g_pf ? 1 + (split_snaps() ? 1 : g_sat_mtp) : ps.T;
     g_xs_valid = false;
     // prefix cache: state at the last chunk boundary before the prompt's last token (kept by pc_store)
@@ -605,15 +631,18 @@ static int prefill_prompt(const Model& m, State& state, Scratch& s, const std::v
             base = 0;
         }
         if (base < 0) pass_trace::prompt(st, [&] { return pass_trace::single(T); },
-            [&] { forward(m, state, ps, prompt.data() + q0, T, st); });
+            [&] { const bool wrong = brief && brief_fault == 1 && g_hidden_tap; g_brief_run.applied |= wrong; g_brief_run.alone += brief && !g_hidden_tap; ShortPlan plan(wrong ? 0 : brief); forward(m, state, ps, prompt.data() + q0, T, st); });
 #line 555
         else if (!ps.no_out) {
             // S was gathered by the target. The fused norm is still in the
             // owner's xn rows. Match the serial final mixer and logit layout.
             Scratch v = rows_view(ps, base, T, ps.seg);
-            g_big_gemm = T > g_gemm_rows;
-            g_hc_active = g_hc_rows;
-            hc_mix(m.final_hc, v, T, st, g_fuse_norm);
+            {
+                ShortPlan plan(brief_fault == 2 ? 0 : brief); g_brief_run.applied |= brief && brief_fault == 2;
+                g_big_gemm = x12::plan_rows(T) > g_gemm_rows;
+                g_hc_active = g_hc_rows;
+                hc_mix(m.final_hc, v, T, st, g_fuse_norm);
+            }
             if (T <= ps.logit_rows)
                 gemv(m.lm_head, v.u, H, ps.logits, VL(), VL(), H, T, st);
             else
@@ -717,7 +746,8 @@ static void copy_prompt(const PromptBufs& dst, const PromptBufs& src, int L, cud
 // hidden row. A later request with the same prompt tokens starts from it (clone_from) instead of
 // recomputing the prompt; the computation that follows is the same as after a prefill of its own.
 struct PEntry { PromptBufs b; std::vector<int> prompt; float* tlog = nullptr; bf16* hrow = nullptr; int row = 0; long used = 0;
-                int B = 0; };  // B > 0: prefix entry (state after B tokens; prompt = its first B + 1 tokens)
+                int B = 0;  // B > 0: prefix entry (state after B tokens; prompt = its first B + 1 tokens)
+                bool start = false; };  // left by a request of QE_COMMON_START: many are about to go on from it
 static PromptBufs g_xs; static std::vector<int> g_xs_prompt; static int g_xs_B = 0;  // boundary state of the last prefill
 static std::vector<PEntry> g_pc; static long g_pc_clock = 0;
 static int g_pc_n = getenv("QE_PROMPT_CACHE") ? atoi(getenv("QE_PROMPT_CACHE")) : 32;  // dc59: multi-turn sessions
@@ -848,7 +878,7 @@ static void xc_mark(const std::vector<int>& prompt, int B) {
 }
 // QE_PREFIX_REPL=1 (default since dcQ, 22/12): when the private prefix pool is full, first replace an entry that only one conversation has
 // outgrown (a longer entry extends it, and all its extensions lie on one line). An entry that several
-// conversations extend, such as a common system prompt, keeps its LRU rank. 0: LRU. Which entry is kept decides
+// conversations extend, such as a common system prompt, keeps its LRU rank, and so does one that the server had read for others (start-...). 0: LRU. Which entry is kept decides
 // what is recomputed, never what is computed: restored and recomputed states are bit-identical.
 static int g_xc_repl = getenv("QE_PREFIX_REPL") && !strcmp(getenv("QE_PREFIX_REPL"), "0") ? 0 : 1;
 
@@ -887,7 +917,7 @@ static void xc_stage(State& state, const std::vector<int>& prompt, int B, cudaSt
     xc_mark(prompt, B);
 }
 // After a prefill (slot `slot`, before any step): keep its prompt state.
-static void pc_store(State& state, int slot, const std::vector<int>& prompt, cudaStream_t st) {
+static void pc_store(State& state, int slot, const std::vector<int>& prompt, cudaStream_t st, bool start = false) {
     if (g_pc.empty() && g_xc.empty()) return;
     gdn_settle(state, slot, st);
     auto victim = [](std::vector<PEntry>& pool) {
@@ -903,7 +933,7 @@ static void pc_store(State& state, int slot, const std::vector<int>& prompt, cud
     // prefix entry: caches of the first B positions from the slot, recurrent states staged at B
     if (g_xs_valid && (int)prompt.size() > g_xs_B && std::equal(g_xs_prompt.begin(), g_xs_prompt.end(), prompt.begin())) {
         bool have = false;
-        for (auto& e : xc_pool()) if (e.used && e.B == g_xs_B && e.prompt == g_xs_prompt) { e.used = ++g_pc_clock; have = true; }
+        for (auto& e : xc_pool()) if (e.used && e.B == g_xs_B && e.prompt == g_xs_prompt) { e.used = ++g_pc_clock; e.start |= start; have = true; }
         if (!have) {
             PEntry* v = victim(xc_pool());
             if (g_xc_repl && xc_n && v->used) {  // pool full
@@ -923,7 +953,7 @@ static void pc_store(State& state, int slot, const std::vector<int>& prompt, cud
                     };
                     for (auto& f : g_xc) if (&f != &e) see(f.prompt, f.B);
                     see(g_xs_prompt, g_xs_B);
-                    if (top && line && (!old || e.used < old->used)) old = &e;
+                    if (top && line && !e.start && (!old || e.used < old->used)) old = &e;
                 }
                 if (old) v = old;
                 static long full = 0, outgrown = 0; ++full; outgrown += old != nullptr;
@@ -933,7 +963,7 @@ static void pc_store(State& state, int slot, const std::vector<int>& prompt, cud
             for (int l = 0; l < NL; l++) { src.gdn[l] = g_xs.gdn[l]; src.gconv[l] = g_xs.gconv[l]; }
             src.ple = g_xs.ple;
             copy_prompt(v->b, src, g_xs_B, st);
-            v->prompt = g_xs_prompt; v->B = g_xs_B; v->row = 0; v->used = ++g_pc_clock;
+            v->prompt = g_xs_prompt; v->B = g_xs_B; v->row = 0; v->start = start; v->used = ++g_pc_clock;
         }
     }
     g_xs_valid = false;
@@ -2925,7 +2955,7 @@ int PromptPack::target(const Model& m, State& state, Scratch& ps, const std::vec
     // A previous forward may still own the suffix. Every intervening target
     // or MTP call writes at most the consumed rows at the front of scratch.
     if (i + 1 == lines.size() ? !g_pack_join : parts[i + 1].slot >= 0) return -1;
-    const int band = g_pack_short && !pos && n == (int)p.size() ? short_band(n) : 0;
+    const int band = g_pack_short && !pos && n == (int)p.size() && !short_plan(0, n) ? short_band(n) : 0;
     if (!band && n < 1024) return -1;
     // By default GEMV packs stay inside one RDMA sum packet. Larger grouped
     // prompts get room for at least two members, still below HC sharding.
@@ -3344,7 +3374,7 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
         }
         return held;
     };
-    std::vector<std::string> cancels;     // rank 0: ids to cancel at the next step
+    std::vector<std::string> cancels;     std::map<std::string, char> in_use;  // rank 0: ids to cancel at the next step; ids whose answer has not ended: a GEN with one of them is refused
     auto out_line = [&](const std::string& l) { if (g_rank == 0) write_all(1, l + "\n"); };
     auto emit = [&](Seq& q, const int* t, int k) {
         if (g_rank != 0 || k <= 0) return;
@@ -3364,7 +3394,7 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
         if (g_gdnd_check) { materialize_slot(state, q.slot, st); gdn_defer_report(st, false); }  // the last state of the sequence, compared
         q.gs.decode_ms = ms(q.t_dec, now());
         char b[256]; snprintf(b, sizeof b, "END %s %s %zu %zu %.1f %.1f %d", q.id.c_str(), q.why.c_str(), q.out.size(), q.prompt.size(), q.gs.prefill_ms, q.gs.decode_ms, q.cached);
-        out_line(b);
+        out_line(b); in_use.erase(q.id);
         draft_stats(q.id, q.gs, q.out.size(), q.sp.temperature);
         if (g_row_ewma && g_sat_stats && !g_rank)
             fprintf(stderr, "SATPROMO id=%s steps=%ld promoted_steps=%ld promoted_frac=%.6f "
@@ -3402,14 +3432,14 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
             const int burst_ms = g_qdraft ? 0 : g_burst_ms, ann_ms = g_qdraft ? 0 : g_announce_ms, quiet_ms = g_quiet_ms;
             bool arm = idle && (burst_ms > 0 || ann_ms > 0);
             LineReader::Clock::time_point deadline{}, opened{}, closed{}, held{}; double kept = 0;  // closed: end of the window without announcements; kept: ms waited past it before a request moved it
-            size_t got = 0, bytes = 0; bool noted = false;
+            size_t got = 0, bytes = 0, lines = 0; bool noted = false;  // lines: a program that never stops writing must not hold the step back, the rest is read before the next one
             auto next = [&] {
                 const bool waits = deadline > closed && !in.ready(0);  // nothing left to read, but a request is announced
                 const bool some = in.next(l, idle && !noted ? -1 : 0, deadline);
                 if (waits) held = now();
                 return some;
             };
-            while (!eof && next()) {
+            while (!eof && (lines < 1024 || deadline > now()) && next()) { ++lines;
                 pass_trace::U received;
                 if constexpr (Trace) received = now_ns();
                 std::istringstream is(l); std::string c, id; is >> c >> id;
@@ -3421,19 +3451,19 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
                 else if (c == "CANCEL") {
                     soon.arrived(id);
                     auto it = std::find_if(queue.begin(), queue.end(), [&](const Pending& p) { return p.id == id; });
-                    if (it != queue.end()) { queue.erase(it); out_line("END " + id + " cancel 0 0 0.0 0.0 0"); }
+                    if (it != queue.end()) { queue.erase(it); in_use.erase(id); out_line("END " + id + " cancel 0 0 0.0 0.0 0"); }
                     else cancels.push_back(id);
                 } else if (c == "GEN") {
                     Seq q; std::string err;
                     soon.arrived(id); got++; bytes += l.size() + 1;
-                    if (!parse_gen(l, q, err)) out_line("ERR " + q.id + " " + err);
+                    if (in_use.count(id)) out_line("ERR - request " + id + " refused: this id is in use until its answer ends"); else if (!parse_gen(l, q, err)) out_line("ERR " + q.id + " " + err);
                     else {
                         if (arm) {
                             opened = now();
                             closed = deadline = Announced::plain(opened, opened, burst_ms, quiet_ms);
                             arm = false;
                         }
-                        queue.push_back({std::move(l), std::move(q.id), {}, q.max_new});
+                        in_use[id]; queue.push_back({std::move(l), std::move(q.id), {}, q.max_new});
                         queue.back().at = now(); if (quiet_ms && deadline != LineReader::Clock::time_point{}) { if (held > closed) kept += ms(closed, held), held = {}; closed = deadline = Announced::plain(opened, queue.back().at, burst_ms, quiet_ms); }
                         if constexpr (Trace) queue.back().recv = received;
                         if (srpt || g_common_pass) queue.back().prompt = std::move(q.prompt);
@@ -3445,7 +3475,7 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
             if (idle && noted && !eof && !in.eof) return false;
             if (held > closed || kept > 0) g_intake.hold(kept + std::max(0., ms(closed, held))); if (held <= closed && quiet_ms && deadline != LineReader::Clock::time_point{} && !in.eof) g_intake.early(ms(closed, opened + std::chrono::milliseconds(burst_ms)));
             const double waited = opened == LineReader::Clock::time_point{} ? 0. : ms(opened, now());
-            if (in.eof) eof = true;
+            if (in.eof && in.buf.empty()) eof = true;
             // Score once per round, without changing either rank's LRU order.
             const bool score = !free_slots.empty() || (slices && (!filling.empty() || !cancels.empty()));
             if (srpt && score) for (auto& p : queue) {
@@ -3686,7 +3716,7 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
         }
         for (auto i = filling.begin(); i != filling.end();) {
             if (!eof && std::find(can.begin(), can.end(), i->id) == can.end()) { ++i; continue; }
-            out_line("END " + i->id + " cancel 0 " + std::to_string(i->prompt.size()) + " 0.0 0.0 " + std::to_string(i->cached));
+            out_line("END " + i->id + " cancel 0 " + std::to_string(i->prompt.size()) + " 0.0 0.0 " + std::to_string(i->cached)); in_use.erase(i->id);
             if (!slices && (g_round_trace || g_draft_stats)) fprintf(stderr, "HALF step=%ld id=%s cancelled at=%d\n", g_hot_step, i->id.c_str(), i->pf.pos);
             CK(cudaStreamSynchronize(st));
             if constexpr (Keep) slot_keep::release(free_slots, i->slot);  // its older states stay valid: the slot still holds their tokens
@@ -3869,7 +3899,7 @@ static int serve_batched(const Model& m, Scratch& s, cudaStream_t st) {
             if constexpr (Trace) if (!slices && !early && !g_rank) log->cur->out = now_ns();
             if (fresh) {
                 if constexpr (Keep) slot_keep::pc_store(state, r.slot, r.prompt, st);
-                else pc_store(state, r.slot, r.prompt, st);
+                else pc_store(state, r.slot, r.prompt, st, !r.id.compare(0, 6, "start-"));
             }
             if constexpr (Trace) if (!slices) log->stored(st, int(r.prompt.size()), r.cached);
             r.why = ended(r.x) ? "stop" : "length";
@@ -4481,11 +4511,11 @@ static int serve(const Model& m, Scratch& s, cudaStream_t st) {
         auto stop = [&]() {
             if (g_rank != 0) return false;
             std::string l;
-            while (in.next(l, 0)) {
+            for (int n = 0; n < 1024 && in.next(l, 0); ++n) {
                 std::istringstream ls(l); std::string c, cid; ls >> c >> cid;
                 if (c == "CANCEL" && cid == id) cancel = true;
                 else if (c == "PING") { printf("PONG\n"); fflush(stdout); }
-                else if (c == "GEN") pending.push_back(l);
+                else if (c == "GEN") { if (cid == id || std::any_of(pending.begin(), pending.end(), [&](const std::string& p) { return !p.compare(0, cid.size() + 5, "GEN " + cid + " "); })) printf("ERR - request %s refused: this id is in use until its answer ends\n", cid.c_str()), fflush(stdout); else pending.push_back(l); }
             }
             return cancel || in.eof;
         };

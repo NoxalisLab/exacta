@@ -145,7 +145,7 @@ static std::vector<std::pair<std::string, std::string>> hs_items(int argc, char*
     if (mode == "serve") N("QE_COMMON_PASS", g_common_pass);
     N("QE_PASS_POUR", pour);
     N("QE_PASS_POUR_FAULT", pour_fault);
-    N("QE_PASS_JOIN_SHORT", g_pass_join_short);
+    N("QE_PASS_JOIN_SHORT", g_pass_join_short); N("QE_PASS_SHORT", g_pass_shorts); N("QE_PASS_SHORT_FAULT", brief_fault);
     N("QE_PASS_TRACE", pass_trace::period);
     N("QE_XOWN_BALANCE", xb::mode);
     N("QE_XOWN_BALANCE_MIN", xb::minimum);

@@ -163,6 +163,7 @@ static std::vector<HotOpt> g_hot_opts = {
     HOT_("QE_RX_SPLIT", g_rx_split, 0, 1, false),
     HOT_("QE_COMMON_PASS", g_common_pass, 0, 1, false),
     HOT_("QE_PASS_JOIN_SHORT", g_pass_join_short, 0, 1, false),
+    HOT_("QE_PASS_SHORT", g_pass_shorts, 0, 64, false),  // other words for the prompts of 1 to 64 tokens: the caches are dropped here, as for every change
     HOT_("QE_HOLD_MS", g_hold_ms, 0, 5000, false),
     HOT_("QE_JOIN_END", g_join_end, 0, 2, false),
     HOT_("QE_DECIDE_END", g_decide_end, 0, 2, false),
@@ -215,6 +216,7 @@ static std::vector<HotCount> g_hot_counts = {
     {"short_packs", &g_short_run.packs}, {"short_members", &g_short_run.members}, {"short_rows", &g_short_run.rows}, {"short_wide", &g_short_run.wide}, {"rx_split", &g_rx_split_sums}, {"rails", &g_rails_sent},
     {"gdn_deferred", &g_gdn_run.deferred}, {"gdn_compared", &g_gdn_run.compared},
     {"join_held", &g_join_run.held}, {"join_company", &g_join_run.company},
+    {"brief_grouped", &g_brief_run.grouped}, {"brief_alone", &g_brief_run.alone}, {"brief_passes", &g_brief_run.passes},
     {"common_pass", &g_common_run.passes}, {"common_members", &g_common_run.members}, {"held_turns", &g_hold_run.turns},
     {"short_joined", &g_common_run.short_joined}, {"short_left", &g_common_run.short_left},
     {"epi_dense", &x12::g_epi_run.n[0]}, {"epi_dense_bf16", &x12::g_epi_run.n[1]}, {"epi_experts", &x12::g_epi_run.n[2]}, {"epi_rest", &x12::g_epi_run.n[3]},
@@ -345,10 +347,11 @@ static bool v15_hot(const std::string&); static void idle_options(); static bool
     // QE_WAVES depends on other options: judged on the values that will be in force, once every word is read
     const auto value = [&](const char* name) { size_t i = 0; while (strcmp(g_hot_opts[i].name, name)) i++; return v[i]; };
     if (pour && value("QE_COMMON_PASS") < pour) return refuse("QE_COMMON_PASS", "below startup QE_PASS_POUR");
-    if (pour || value("QE_PASS_JOIN_SHORT"))
+    if (const char* why = pass_short_refused(value("QE_PASS_SHORT"), value("QE_COMMON_PASS"))) return refuse("QE_PASS_SHORT", why);
+    if (pour || value("QE_PASS_JOIN_SHORT") || value("QE_PASS_SHORT"))
         if (const char* why = short_refused(value("QE_COMMON_PASS"), value("QE_PROMPT_SKIP"),
                                              value("QE_PF_LATE_WAIT"), value("QE_PF_COMM2")))
-            return refuse(pour ? "QE_PASS_POUR" : "QE_PASS_JOIN_SHORT", why);
+            return refuse(pour ? "QE_PASS_POUR" : value("QE_PASS_SHORT") ? "QE_PASS_SHORT" : "QE_PASS_JOIN_SHORT", why);
     if (const char* why = series_refused(value("QE_DECIDE_END"), value("QE_SERIES_MAX"), value("QE_SERIES_STEP"), value("QE_JOIN_END"), value("QE_SERIES_LIVE"), value("QE_SERIES_SPLIT"), value("QE_COMMON_PASS"), value("QE_PROMPT_SKIP"), value("QE_PF_LATE_WAIT"), value("QE_PF_COMM2"))) return refuse(value("QE_SERIES_MAX") ? "QE_SERIES_MAX" : "QE_DECIDE_END", why);
     if (const char* why = ple::refused(value("QE_PLE_TILES"), value("QE_PLE_HALF"), value("QE_PF_LATE_WAIT"))) return refuse("prompt", why);
     if (const char* why = mtp_half::refused(value("QE_MTP_HALF"), value("QE_PF_LATE_WAIT"), value("QE_PF_COMM2"))) return refuse("prompt", why);

@@ -1,9 +1,10 @@
-// The settings of 0.2.0, put in the environment of `exacta serve` before anything reads it, each one only where the variable is not there: a
+// The settings of 0.2.0, and one of 0.2.2, put in the environment of `exacta serve` before anything reads it, each one only where the variable is not there: a
 // variable that is there wins, even empty. QE_DEFAULTS=0: none of them, the engine as it was. The value of before of each one is in the README.
 // Only where they were measured: Qwen4-35B-A3B (an engine compiled for another model keeps its own starting prices, nothing here touches
 // it), two machines, two sequences and more, prompts read in v14 (QE_V15 unset or 0).
 // Each option keeps its conditions. Where a value that was asked for is refused at start, the same value from here is given up and said (given_up).
-// No value changes a word of an answer; they change the time (docs/METHODES.md 10.128, 10.131, 10.138, 10.139, 10.141).
+// The values of 0.2.0 change no word of an answer, only the time (docs/METHODES.md 10.128, 10.131, 10.138, 10.139, 10.141). The one of 0.2.2, QE_PASS_SHORT,
+// changes the answers to prompts of 1 to 64 tokens (10.140); QE_PASS_SHORT=0 alone gives back the words of before, and so does QE_DEFAULTS=0.
 #pragma once
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,8 @@ static Value table[] = {
     {"QE_PROMPT_CACHE", "0"},
     // what goes with it: 32 states of 14,336 tokens, so that a long conversation goes on from its last one; one full recurrent state for each place pays for part of them (dcEt)
     {"QE_PREFIX_LEN", "14336"}, {"QE_SNAP_ONE", "1"},
+    // 0.2.2: prompts of 1 to 64 tokens take the kernels of 65 to 128 and share a pass, up to 64 of them. It needs the common pass (dcPc; quality: dcPq)
+    {"QE_PASS_SHORT", "64"},
 };
 constexpr bool measured_model = NL == 40 && VOCAB == 248320 && H == 2048;
 static const char* off(const char* name) { const char* v = getenv(name); return v && *v && strcmp(v, "0") ? v : nullptr; }
@@ -56,10 +59,10 @@ static bool took(const char* name) { for (const Value& x : table) if (x.taken &&
 // A refusal of `name`: true when its value is from here. The caller then puts it back to the value of before. Both ranks see the same.
 static bool given_up(int rank, const char* name, const char* why) {
     if (!took(name)) return false;
-    fprintf(stderr, "rank %d %s: the setting of 0.2.0 is not possible here, as before without it: %s\n", rank, name, why); return true;
+    fprintf(stderr, "rank %d %s: the setting of 0.2.2 is not possible here, as before without it: %s\n", rank, name, why); return true;
 }
 static void say(int rank) {
     int n = 0; std::string own; for (const Value& x : table) if (x.taken) ++n; else if (getenv(x.name)) own += std::string(" ") + x.name;
-    if (n) fprintf(stderr, "rank %d settings of 0.2.0: %d of %zu taken%s%s (QE_DEFAULTS=0: none)\n", rank, n, sizeof table / sizeof *table, own.empty() ? "" : ", given by the environment:", own.c_str());
+    if (n) fprintf(stderr, "rank %d settings of 0.2.2: %d of %zu taken%s%s (QE_DEFAULTS=0: none)\n", rank, n, sizeof table / sizeof *table, own.empty() ? "" : ", given by the environment:", own.c_str());
 }
 }

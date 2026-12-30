@@ -166,6 +166,29 @@ def main():
     case("the state of the beginning was dropped: one answer says so, the next prompt brings it back", dict(on, POOL=2), lost,
          [alone[0], (7168, [("start", 1, 7297, 0), own(len(group[1]), 7168)]), (7168, [own(len(group[2]), 7168)]), (0, [own(2500, 0)]), (0, [own(2500, 0)]),
           (0, [own(len(group[3]), 0)]), (7168, [("start", 1, 7297, 0), own(len(group[4]), 7168)]), (7168, [own(13000, 7168)])])
+    small, other = dict(on, QE_PREFIX_ENTRIES=4, POOL=4), lambda i: text(90 + i, 2500)
+    first, read = [alone[0], (7168, [("start", 1, 7297, 0), own(len(group[1]), 7168)])], (0, [own(2500, 0)])
+    case("a group comes back after as many states as the engine keeps: its first prompt asks again, no other one reads the beginning", small, group[:2] + [other(i) for i in range(3)] + group[2:4], first + [read] * 3 + [(7168, [("start", 1, 7297, 0), own(len(group[2]), 7168)]), (7168, [own(len(group[3]), 7168)])])
+    case("the same, one state less in between: nothing is added", small, group[:2] + [other(i) for i in range(2)] + group[2:4], first + [read] * 2 + [(7168, [own(len(g), 7168)]) for g in group[2:4]])
+    case("a group in which each prompt leaves its state, as many as the engine keeps and more: a use of the beginning counts, it goes once", small, [C + text(300 + i, 1500 + i) for i in range(9)],
+         [(0, [own(9500, 0)]), (7168, [("start", 1, 7297, 0), own(9501, 7168)])] + [(7168, [own(9500 + i, 7168)]) for i in range(2, 9)])
+    case("the engine still had it (it keeps more than the server was told): the few tokens behind it are read, no more", dict(small, POOL=32), group[:2] + [other(i) for i in range(4)] + group[2:3], first + [read] * 4 + [(7168, [("start", 1, 7297, 7168), own(len(group[2]), 7168)])])
+    small32 = dict(QE_COMMON_START=1024); far = [text(500 + i, 2500) for i in range(32)]; P = lambda i: C + text(600 + i, 1500); start = lambda n, has=0: ("start", 1, n + 129, has); two = [P(2), P(3)]
+    begun = [(0, [own(9500, 0)]), (7168, [start(7168), own(9500, 7168)])]; none = (0, [own(2500, 0)]); E = C + text(7, 2000); nested = [E + text(610 + i, 2000) for i in range(2)]
+    case("a group inside a group: the shorter beginning grows old from its own last use", small32, two + nested + far[:30] + [P(7)],
+         begun + [(7168, [own(12000, 7168)]), (9216, [start(9216, 7168), own(12000, 9216)])] + [none] * 30 + [(7168, [start(7168), own(9500, 7168)])])
+    case("a beginning used half way is not old: nothing is added", small32, two + far[:20] + [P(4)] + far[20:] + [text(640 + i, 2500) for i in range(8)] + [P(5)],
+         begun + [none] * 20 + [(7168, [own(9500, 7168)])] + [none] * 20 + [(7168, [own(9500, 7168)])])
+    case("one prompt sent 32 times is one state: nothing is added", small32, two + [far[0]] * 32 + [P(4)] + [far[0]] * 32 + [P(5)], begun + [none] + [(2048, [own(2500, 2048)])] * 31 + [(7168, [own(9500, 7168)])] + [(2048, [own(2500, 2048)])] * 32 + [(7168, [own(9500, 7168)])])
+    case("a short question brings the beginning back: nothing is added after it", small32, two + far + [C + text(8, 100), P(4)], begun + [none] * 32 + [(0, [own(8100, 0)]), (7168, [own(9500, 7168)])])
+    deep = [L + text(160, 60)]; deep.append(deep[0] + text(161, 40)); deep.append(deep[1] + text(162, 40))
+    case("a conversation longer than the states that are kept, alone after as many states as the engine keeps: as before, one turn asks and the next one does not", small32, deep[:2] + far + deep[2:],
+         [(0, [own(16060, 0)]), (14336, [start(14336), own(16100, 14336)])] + [none] * 32 + [(0, [own(16140, 0)])])
+    turns4 = [text(700, 2500)]
+    for i in range(6): turns4.append(turns4[-1] + text(701 + i, 1100))
+    case("a conversation of seven turns has one state, not seven: the beginning is still there", dict(small, POOL=32), group[:2] + turns4 + group[2:3],
+         first + [(0, [own(2500, 0)])] + [(b(p), [own(len(q), b(p))]) for p, q in zip(turns4, turns4[1:])] + [(7168, [own(len(group[2]), 7168)])])
+    case("a conversation that comes back after as many states as the engine keeps: nothing is added", small, [talk[1]] + [other(i) for i in range(4)] + [talk[2]], [(0, [own(len(talk[1]), 0)])] + [read] * 4 + [(0, [own(len(talk[2]), 0)])])
     case("a short question behind the instructions leaves a state that the others find: nothing is added", on, [C + text(3, 100), C + text(4, 2000), C + text(5, 2000)],
          [(0, [own(8100, 0)]), (7168, [own(10000, 7168)]), (7168, [own(10000, 7168)])])
     case("the same, behind a longer one: it leaves that state itself, nothing is added", on, [C + text(3, 3000), C + text(4, 100), C + text(5, 2000)],
@@ -201,6 +224,12 @@ def main():
     s = new(); plans = [s.first(*s.keys(p)) for p in P[:4]]; s.told(k[1], plans[1], 7168); s.told(k[3], plans[3], 0)   # the fourth one says that it was dropped; the third one, that had found it before, says so after
     s.told(k[2], plans[2], 7168); again = s.first(*s.keys(P[4]))
     check("an answer that had found the beginning ends after one that no longer had: it is asked for again", [p[0] for p in plans] == [0, 7297, 0, 0] and again[0] == 7297, str((plans, again)))
+    s = scope["Starts"](2048, 14336, 2); plans = [s.first(*s.keys(p)) for p in P[:3] + [text(420 + i, 2500) for i in range(2)]]   # two states kept: the two others have made the beginning fall out
+    s.told(k[2], plans[2], 7168); again = s.first(*s.keys(P[4]))   # the third one had found it, and says so only now
+    check("an answer that had found the beginning ends after it has fallen out: it is asked for again", [p[0] for p in plans] == [0, 7297, 0, 0, 0] and again[0] == 7297, str((plans, again)))
+    s = new(); s.MOST = 20
+    for i in range(12): s.first(*s.keys(P[i]))
+    check("no more beginnings are remembered than allowed", len(s.held) == 20, str(len(s.held)))
     s = new(); s.first(*s.keys(P[0])); got = []
     for p in P[1:4]: q = s.first(*s.keys(p)); got.append((q[0], s.told(s.keys(p)[0], q, 0)))
     now[0] += s.PAUSE - 1; early = s.first(*s.keys(P[4])); s.told(k[4], early, 0); now[0] += 2; late = s.first(*s.keys(P[5]))
@@ -215,6 +244,18 @@ def main():
 BAD = {"the reading of a beginning counts as silence": ("                    self.behind = True  # a prompt also", "                    pass  # a prompt also"),
        "the end of a beginning is not looked at": ('''            if self.behind and kind in ("TOK", "END"):''', '''            if self.behind and kind in ("TOK", "END") and not rid.startswith("start-"):'''),
        "shorter beginnings than asked": ("-(-least // self.UNIT)", "least // self.UNIT"),
+       "a beginning is never missing": ("if x and x[3]:  #", "if False:  #"),
+       "one state less": ("while len(self.table) > self.room:", "while len(self.table) >= self.room:"),
+       "one state more": ("while len(self.table) > self.room:", "while len(self.table) > self.room + 1:"),
+       "any state can be missing": ("if x and x[3]:  #", "if x:  #"),
+       "a late answer brings back what has fallen out": ("x[1], self.number, True", "x[1], x[2], True"),
+       "remembers without a limit": ("while len(self.held) > self.MOST:", "while False:"),
+       "a use does not count": ("                self.use(keys[has - 1])\n", "                pass\n"),
+       "the order of use is not kept": ("            self.table.move_to_end(d)\n", ""),
+       "a beginning made again does not count": ("shared or group and k == common", "group and k == common"),
+       "a conversation outgrows a beginning": (" and not now[has - 1][3]:", ":"),
+       "an outgrown state keeps its place": ("                    self.table.pop(keys[has - 1], None)", "                    pass"),
+       "a long conversation is taken for a group": ("and not crowded, False  #", "and not crowded, True  #"),
        "asks for a prompt that only goes on": ("common = min(seen, self.longest)", "common = min(seen, self.longest); has = has if has < common else 0"),
        "asks for the whole of a prompt": ("<= common < len(keys) and", "<= common and"),
        "never told that a state is gone": ("held, by = False, number\n", "pass\n"),
@@ -222,7 +263,7 @@ BAD = {"the reading of a beginning counts as silence": ("                    sel
        "forgets the state of a prompt read again": ("and (k == cached // self.UNIT or k == len(keys) <= self.longest):", "and k == cached // self.UNIT:"),
        "one token short": ("range(4 * (self.UNIT + 1), len(b) + 1, 4 * self.UNIT)", "range(4 * self.UNIT, len(b) + 1, 4 * self.UNIT)"),
        "longer than a state": ("common = min(seen, self.longest)", "common = seen"),
-       "does not remember what it has asked": ("if ask and k == common or k", "if k"),
+       "does not remember what it has asked": ("if ask and k == common or k == len", "if k == len"),
        "asks for a conversation longer than the states": ("            if ask and now[seen - 1][1] and", "            if False and"),
        "takes a group for a conversation": ("== now[seen - 1][1]:\n", "is not None:\n"),
        "the last tokens count": ("    TAIL = 8 ", "    TAIL = 0 "),
@@ -230,8 +271,8 @@ BAD = {"the reading of a beginning counts as silence": ("                    sel
        "an end is never forgotten": ("self.own(b, k) if k == len(keys) else None", "self.own(b, k) if k == len(keys) else (now[k - 1] or (0, None))[1]"),
        "never gives up": ("self.missed, self.until = 0, time.monotonic() + self.PAUSE", "self.missed = 0"),
        "gives up for good": ("time.monotonic() + self.PAUSE", "float('inf')"),
-       "a conversation too long to leave a state asks for nothing": ("ask = has + self.AHEAD <= common and not crowded", "ask = False"),
-       "asks when others wait": (" and not crowded  #", "  #"),
+       "a conversation too long to leave a state asks for nothing": ("ask, group = has + self.AHEAD <= common and not crowded,", "ask, group = False,"),
+       "asks when others wait": (" and not crowded, False  #", ", False  #"),
        "a conversation asks for little": ("    AHEAD = 4 ", "    AHEAD = 2 "),
        "a late answer undoes what was made since": ("elif by <= number and", "elif"),
        "a late answer brings back what was dropped since": ("if by <= number and (", "if True and ("),

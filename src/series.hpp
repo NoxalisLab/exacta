@@ -64,7 +64,7 @@ static inline SeriesCost series_cost(const std::vector<SeriesPrompt>& v, const S
             for (int j = i; j < i + k; ++j) { placed[j] = 1; more[j] = whole && j == i + k - 1; }
         }
         placed[i] = 1; more[i] = 0;
-        if (const int band = r.shorts && n > 1 && !pos[i] ? series_band(v[i].len) : 0) {  // whole short prompts of one band share a launch
+        if (const int band = r.shorts && n > 1 && !pos[i] && !short_plan(0, v[i].len) ? series_band(v[i].len) : 0) {  // whole short prompts of one band share a launch
             const int limit = short_limit(band, r.short_rows), stop = r.median && i < n / 2 + 1 ? n / 2 + 1 : n;
             int used = pos[i] = v[i].len;
             for (int j = i + 1; j < stop && v[j].reads && !pos[j] && v[j].after < i && series_band(v[j].len) == band && used + v[j].len <= limit; ++j) used += pos[j] = v[j].len;

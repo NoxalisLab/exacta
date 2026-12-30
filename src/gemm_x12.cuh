@@ -572,7 +572,7 @@ static __global__ void panel_gemm(PW W, const bf16* X, int ldx, int T, float* ou
 // bf16 rounding (EPI 2) store. Same bits, without the [T][rows] fp32 round trip.
 // 1 = where densebench 17/12 measured a gain (>= 4096 rows, or k 256 above 512 rows), 2 = every eligible GEMM.
 // Compatible multi-slot prompts. Only dispatch and split K use logical rows.
-static thread_local int tail_plan = 0;
+// tail_plan (kernels.cuh, 0: the rows of the launch). A launch of 8 rows or fewer planned on more than 64 takes the kernels of its plan (QE_PASS_SHORT).
 // QE_MTP_KV: K split of the next launch, that of the whole matrix its rows come from. 0: its own.
 static thread_local int plan_slices = 0;
 static inline int split_of(int nx, int ny, int K) {
@@ -922,12 +922,12 @@ inline void launch_dense(PW W, const bf16* X, int ldx, int T, float* Y, int ldy,
             check(cudaMallocAsync(reinterpret_cast<void**>(&parts), need, s));
     }
     if (int n = ref ? 0 : heavy_count(W)) {
-        heavy_dense<M,N,WM,WN>(W,X,ldx,T,Y,ldy,s,grid,n,parts,!parts && T > 8 && dense_epi(W,T),
+        heavy_dense<M,N,WM,WN>(W,X,ldx,T,Y,ldy,s,grid,n,parts,!parts && (T > 8 || plan_T > 64) && dense_epi(W,T),
             [&](float* y, int ld) { launch_dense<M,N,WM,WN>(W,X,ldx,T,y,ld,s,plan_T,true); });
         if (parts && !keep) check(cudaFreeAsync(parts, s));
         return;
     }
-    if (!parts && T > 8 && dense_epi(W, T)) {
+    if (!parts && (T > 8 || plan_T > 64) && dense_epi(W, T)) {
         if (launch_epi<M,N,WM,WN,1>(W, X, ldx, T, Y, ldy, grid, NT, s)) return;
         panel_gemm_e<M,N,WM,WN,1><<<grid,NT,0,s>>>(W, X, ldx, T, Y, ldy);
         check(cudaGetLastError());
@@ -1005,7 +1005,7 @@ inline bool launch_dense_bf16(PW W, const bf16* X, int ldx, int T, float* Y, bf1
 // x12_gemm into Y and rounds Y itself).
 inline bool x12_gemm_bf16(const PW& W, const bf16* X, int ldx, int T, float* Y, bf16* Z, int ldz, cudaStream_t s) {
     using namespace x12;
-    if (T <= 8 || T > 1024 || !W.rows || W.K > 65535 || W.K % 8 != 0 || ldx < W.K || ldz < W.rows) return false;
+    if ((T <= 8 && tail_plan <= 64) || T > 1024 || !W.rows || W.K > 65535 || W.K % 8 != 0 || ldx < W.K || ldz < W.rows) return false;
     if (W.dec && tap_dense) {
         const auto tap = tap_dense; tap_dense = nullptr;
         const bool done = x12_gemm_bf16(W, X, ldx, T, Y, Z, ldz, s); tap_dense = tap;
@@ -1024,7 +1024,7 @@ inline void x12_gemm(const PW& W, const bf16* X, int ldx, int T, float* Y, int l
     require(T >= 0 && T <= 1024 && W.rows >= 0 && W.K > 0 && W.K <= 65535 &&
             W.K % 8 == 0 && ldx >= W.K && ldy >= W.rows, "x12_gemm: invalid shape or stride");
     if (!T || !W.rows) return;
-    if (T <= 8) {
+    if (T <= 8 && tail_plan <= 64) {
         if (int n = heavy_count(W)) {
             return heavy_dense<0,0,0,0>(W,X,ldx,T,Y,ldy,s,dim3(1),n,nullptr,false,
                 [&](float* y, int ld) {
@@ -1644,7 +1644,7 @@ inline void grouped(const PW& W, const bf16* X, const int* ids, Out* Y, int T,
         require(!ids && W.K == 512 && kl == 8 && koff == 0 && rows == hidden,
                 "RFUSE requires the remapped XOWN list and a single K panel");
     } else ws.group(ids, T, kl, koff, s);
-    if (g_fast && T >= g_fast_rows && W.K % FKT == 0) {
+    if (g_fast && std::max(T, tail_plan) >= g_fast_rows && W.K % FKT == 0) {
         if (g_pf_epi == 2 && !g_epi_ref) {  // both epilogues with the tiles chosen below
             const int asked = g_pf_epi;
             const bool on = g_fast >= 2 && g_t128 && T >= 128 && rows % 64 == 0;

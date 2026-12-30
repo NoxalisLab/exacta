@@ -1,5 +1,73 @@
 # Changelog
 
+## v0.2.2 (2026-12-30)
+
+### Read this before you upgrade
+
+- **The answers to prompts of 64 tokens or fewer change** (chat template included, so questions of one or two sentences). They are still computed in BF16, without quantisation, but as prompts of 65 to 128 tokens always were, and not with
+  computations of their own: other roundings, so another word may be chosen somewhere. The same request still gives the same answer, alone or among others. Prompts of 65 tokens and more, and the later turns of a conversation read from a kept
+  state, keep the words of v0.2.1. On 210 short prompts, 111 of the answers of 24 tokens were not the same as before; on 92 longer ones, none [measured, 27 December].
+  Why: these prompts could not share a pass, so 64 of them were read in 8 groups, one after the other. **`EXTRA_ENV="QE_PASS_SHORT=0"` gives all the words of v0.2.1 back.**
+- **The engine changes: run `package/install.sh` again** (README, "Upgrading from v0.2.0 or v0.2.1").
+
+### Faster
+
+- **Short prompts are read together: `QE_PASS_SHORT=64`, on by default.** Measured on 27 December, three rounds, one engine whose option is changed while it runs:
+
+  | | v0.2.1 | v0.2.2 |
+  |---|---:|---:|
+  | 64 conversations with short prompts, whole load | reference | **+5.1 % tokens per second** (4.9 to 5.4) |
+  | 64 short prompts at once, last first word | 3.36 s | **1.28 s** |
+  | 32 conversations, whole load | reference | +3.9 % |
+  | 8 running answers while 56 short prompts arrive, longest silence | 2.52 s | 1.08 s |
+  | A short prompt alone, first word | 151 ms | 145 ms |
+  | Bursts of prompts of more than 64 tokens | reference | the same (0.0 to +0.1 %) |
+
+  The price: once the prompts are read, 0.4 to 0.6 % fewer tokens per second with 32 and 64 conversations (other words, so other drafts).
+  Quality, on 1,400 prompts, with a limit written before the test (at most 5 % further from the same model in FP32 on average): +0.1 % [-1.7 ; +2.0]; the first choice is that of FP32 96.14 % of the time, 96.25 % before, 94.98 % for
+  Transformers in BF16. These figures come from our development engine, before this version was put together.
+
+### Repaired
+
+- **`install.sh` deleted the sources of the checkout when `QE_DIR` was the checkout itself.** It empties `QE_DIR/src` before it copies the sources there: with one folder for both, the 89 files of `src/` were gone and the
+  installation stopped (`git checkout -- src` brings back what was committed). It now looks first, whatever the path or the link that leads there, and refuses before anything is written; `install.sh --check` says it too.
+  A `QE_DIR` that both machines share (NFS) failed in the middle with a message about NCCL: it is refused with the reason. There since v0.1.x. (`tests/install_dirs_test.py`)
+- **`QE_COMMON_START`: a beginning just read for several agents could be dropped before it had served them**, when the table of kept states is full. A full table first gives up a state that a single conversation has outgrown, and a new
+  beginning looks like one until a second agent has gone on from it. It now keeps its rank, the oldest first, like the beginnings that several conversations extend. Only which state is kept changes, never a word of an answer; nothing changes without
+  `QE_COMMON_START`.
+- **`QE_COMMON_START`: a group that came back all at once could read its beginning again, each agent on its own.** The front takes for granted that the engine still keeps a beginning until an answer says otherwise. When
+  the table of kept states had been filled by others in the meantime, a whole group was sent before the first of these answers. It now follows which of the states kept (`QE_PREFIX_ENTRIES`) were used last, and a beginning that should
+  be gone is asked for again. Where the engine still had it, that costs the 129 tokens read behind it. Same answers; nothing changes without `QE_COMMON_START`. (`tests/server_start_test.py`)
+- **A request with `max_tokens`, `max_completion_tokens`, `qengine.drafts`, `top_k` or `stop` of a wrong kind (a text where a number is needed) got no answer at all**: its connection was closed. It now gets an error 400 that says so. The same for a `stream_options` that is not an object, whose connection was closed once the answer had begun, and a `temperature` that is
+  not a finite number is refused by the front. The service went
+  on in both cases. (`tests/server_words_test.py`)
+- **With 64 clients at once, a request could be refused with 503 `server busy` though nobody waited.** The front takes 64 requests at a time (`QE_MAX_QUEUE`), and gave a place back just after it had sent the end of an answer. A client that asks its
+  next question as soon as it has read that end could arrive before: 1 or 2 questions of 218 in a trial with 64 clients on a PC, without a GPU. The place is now given back when the engine is done with the request, before the end of the answer is sent. The limit is the same, 64
+  requests at most, and no word of an answer changes. There since v0.1.x. (`tests/server_queue_test.py`)
+- **The engine's own line protocol (`exacta serve`, its standard input).** Not reachable through the HTTP front: it numbers the requests itself and never sends `PING`. Only a program of yours that starts the engine and writes to it is concerned.
+  Two requests with the same id at the same time had their tokens mixed under that id: the second is now refused, until the first has ended. `PING` lines sent without a pause could hold a request back for as long as they lasted: at most 1,024 lines are now read before each step.
+
+### Test of this release
+
+On the two machines, on 30 December, before it was published: the files of this release but the documents (`.md`), byte for byte, and but the references of `tests/references/pass_short/`, which this test recorded. Every point passed, every step at the first try.
+
+- **Installations.** v0.2.1 brought to v0.2.2 in the same folder, with the same `exacta.conf`; v0.2.2 in an empty folder, the engine built from nothing. Ready 169 to 174 s after `start.sh`, 35 s from an image of the weights. The image of `deploy/` was built.
+- **Words.** 218 questions, each alone, among 8 and among 64. The 141 prompts of 65 tokens and more have the words of v0.2.1; 71 of the 77 shorter ones have others. With `QE_PASS_SHORT=0`, all 218 have the words of v0.2.1, and the 96 recorded answers of 13 December are found again.
+- **Memory.** 5,236 and 5,738 MB free at the worst moment of 32 prompts of 28,000 tokens together.
+
+### Not tried with v0.2.2
+
+- **The writing of the image of the weights by the package (`package/faststart.sh on`, one file of about 96 GB)**: the disk of our first machine has no room for a second image. The start above used an image written earlier, compared byte for byte with the checkpoint. The script and the code that writes the image are those of
+  v0.2.0, file for file.
+- The service started by docker compose (its files were only read), and the systemd unit.
+- An upgrade from v0.2.0 or v0.1.x, and going back from v0.2.2 to v0.2.1.
+- The download of the checkpoint, and a second machine with its own copy of it.
+- `exactness_test.py` and `seeded_test.py`.
+
+### Not said with v0.2.1
+
+- `package/faststart.sh` was not played on the machines for v0.2.1, and its page did not say so. Its file is the one of v0.2.0, for which it passed its own test.
+
 ## v0.2.1 (2026-12-29)
 
 The engine is the one of v0.2.0, file for file. Only the HTTP front changes. **The answers are the same**, but for requests with `stop` in which a string was missed: their text now

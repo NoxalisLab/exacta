@@ -27,7 +27,7 @@ the repository of the draft head on Hugging Face (`noxalis/qengine-mtp2`, which 
 `qengine-head`, the file `qengine.conf`. The files, the binary, the container and the image are named `exacta` since v0.2.0, and the `QE_*` variables do not change. Older entries of the changelog, results of
 that time and some comments in the sources keep the old name.
 
-Status: v0.2.1 (first public release v0.1.0 on 14/12/2026). Measured on one pair of machines by the author; not yet reproduced
+Status: v0.2.2, 30/12/2026 (first public release v0.1.0 on 14/12/2026). Measured on one pair of machines by the author; not yet reproduced
 by a third party. Every figure below carries its conditions.
 
 ## Results against vLLM (28 and 29 December 2026, same machines, one engine at a time)
@@ -169,7 +169,7 @@ package/start.sh         # starts both ranks; returns when GET /health answers (
 python3 tests/reference_test.py --url http://127.0.0.1:8010   # 24 greedy + 24 seeded outputs vs references
 ```
 
-`QE_DIR` must be another folder than this checkout: `install.sh` empties `QE_DIR/src` before it copies the sources there.
+`QE_DIR` is a folder of its own on each machine, neither this checkout nor one that the two machines share: `install.sh` empties `QE_DIR/src` before it copies the sources there. It checks that first, and refuses.
 
 What `install.sh` does, in order (each step prints `ok` / `FAIL` / `note` lines and can be re-run):
 
@@ -197,13 +197,19 @@ What `install.sh` does, in order (each step prints `ok` / `FAIL` / `note` lines 
 
 `install.sh --check` runs only the checks and changes nothing. `install.sh --no-fetch` skips step 1.
 
-## Upgrading from v0.2.0
+## Upgrading from v0.2.0 or v0.2.1
 
-The engine and its settings are the same: only the HTTP front changes (`server/exacta_server.py`). The answers are the same too, but for requests with `stop`: a string that v0.2.0 could leave in the text is
-now always found, so such an answer ends before it, with fewer tokens counted and fewer `token_ids`. Stop the service (`package/stop.sh`, or `sudo systemctl stop exacta-head`),
-bring the same folder to v0.2.1 and start it again with the same `package/exacta.conf`. Nothing is built again, so `package/status.sh` goes on showing the commit
-that the engine was built from. In another folder: copy that file, and with systemd install the unit again, it holds the path. If you run the image of the [`Dockerfile`](Dockerfile) instead of the package, build it again: the front is copied
-into it. To go back, the same way with v0.2.0.
+**The answers to short prompts change.** A prompt of 64 tokens or fewer, chat template included, is now read together with the others, with the computation that prompts of 65 to 128 tokens always had:
+still BF16, other roundings, so another word may be chosen somewhere ("Read this before you upgrade" in [CHANGELOG.md](CHANGELOG.md)). Prompts of 65 tokens and more keep their words. To keep all the words of
+v0.2.1: `EXTRA_ENV="QE_PASS_SHORT=0"` in `package/exacta.conf`.
+
+1. Stop the service: `package/stop.sh`, or `sudo systemctl stop exacta-head`.
+2. Bring the same folder to v0.2.2 and keep `package/exacta.conf`: no line of it has to change.
+3. **`package/install.sh`: the engine is built again**, the whole command took 11 minutes on 29 December, the check of the checkpoint included. The checkpoint and the draft head are used again. Without it, `start.sh` would go on with the old engine and its old answers.
+4. `package/start.sh`. With fast start: it says that the engine is another one and starts from the checkpoint; `package/faststart.sh on` writes the image again.
+
+In another folder: copy `package/exacta.conf`, and with systemd install the unit again, it holds the path. If you run the image of the [`Dockerfile`](Dockerfile) instead of the package, build it again.
+To go back: the same steps with v0.2.1 (not tried). From v0.2.0, read also what v0.2.1 changed for requests with `stop` ([CHANGELOG.md](CHANGELOG.md)).
 
 The repository has a new address, <https://github.com/NoxalisLab/exacta>. GitHub sends the old one there, so `git fetch` goes on working in the checkout that you have; to write the new one:
 `git remote set-url origin https://github.com/NoxalisLab/exacta.git`. Do not rename the folder of a checkout in use for that: the systemd unit holds its path.
@@ -212,12 +218,12 @@ The repository has a new address, <https://github.com/NoxalisLab/exacta>. GitHub
 
 1. **Stop the service with the scripts it was started with, before you change the checkout:** `sudo systemctl disable --now qengine-head` if you use the
    unit, else `package/stop.sh`. The `stop.sh` of v0.2.0 leaves alone a container that an earlier version started.
-2. Get v0.2.1 and **make a new `package/exacta.conf` from `package/exacta.conf.example`**, with your addresses, devices, paths and `QE_DIR` from `qengine.conf`.
+2. Get v0.2.2 and **make a new `package/exacta.conf` from `package/exacta.conf.example`**, with your addresses, devices, paths and `QE_DIR` from `qengine.conf`.
    Do not go on with the old file: it keeps 4 places, and `QE_IMAGE=qengine:runtime` names the old runtime image, which holds the front of v0.1.4.
 3. `package/install.sh`, then `package/start.sh`. The checkpoint and the draft head are used again, nothing heavy is downloaded.
 4. With systemd, install the new unit `exacta-head` ("Production").
 
-What changes for you: 32 places instead of 4, about 30 GB more memory in use on each machine, 39 settings that the engine takes by itself. Read
+What changes for you: 32 places instead of 4, about 30 GB more memory in use on each machine, 40 settings that the engine takes by itself, other words for prompts of 64 tokens or fewer. Read
 "Read this before you upgrade" in [CHANGELOG.md](CHANGELOG.md) first. To go back: `package/stop.sh`, check out v0.1.4, `package/install.sh`. API clients change nothing.
 
 ## Production
@@ -276,14 +282,15 @@ commented there) holds the site values; the scripts turn them into the engine's 
 | `EXTRA_ENV` | empty | any other engine variable, `K=V K=V`, applied to both ranks |
 
 Every engine and HTTP-front variable (`QE_*`), with its default and meaning, is documented in
-[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). **Since v0.2.0 `serve` takes 39 settings by itself** (list, values of before and what was measured: same
-page). A variable that you set wins; `QE_DEFAULTS=0` takes none of them; none changes a word of an answer. The most useful variables:
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). **`serve` takes 40 settings by itself** (list, values of before and what was measured: same
+page). A variable that you set wins; `QE_DEFAULTS=0` takes none of them. 39 of them change no word of an answer; `QE_PASS_SHORT` changes those of prompts of 64 tokens or fewer. The most useful variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `QE_AUTO_SEED` | 1 | sampled request without `seed`: seed derived from the request (same request, same output); 0: random |
 | `QE_DRAFTS` | 4 | drafts per step when the request names none (1-7) |
-| `QE_DEFAULTS` | 1 | 0: none of the 39 settings of v0.2.0 |
+| `QE_DEFAULTS` | 1 | 0: none of the 40 settings |
+| `QE_PASS_SHORT` | 64 | prompts of 64 tokens or fewer are read together, up to 64 in one pass: +5.1 % tokens per second with 64 conversations, last first word of 64 short prompts after 1.3 s instead of 3.4. They get other words than up to v0.2.1; 0: the words of before |
 | `QE_BURST_MS`, `QE_BURST_QUIET_MS` | 50, 10 | an idle engine waits up to 50 ms for the other requests of a burst, and stops 10 ms after the last one; `QE_BURST_MS=0`: no wait |
 | `QE_SERIES_MAX` | 2 | a step of the running answers after two passes of prompts, so that they do not freeze behind long questions; 0: the order of before |
 | `QE_PREFIX_LEN` | 14336 | longest kept state of a conversation, in tokens; 8192: the length of before |
@@ -350,7 +357,8 @@ string without one).
 | `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `min_p`, `logit_bias`, `logprobs`, `top_logprobs`, `n` > 1, `best_of`, `response_format`, `echo`, `suffix`, `min_tokens`, `ignore_eos`, `stop_token_ids`, `use_beam_search`, `tool_choice` other than `auto`, guided / structured outputs | **not supported: refused with HTTP 400**, never silently ignored; their neutral values (penalties 0, `repetition_penalty` 1, `n` 1, ...) are accepted |
 | images, audio, video | not supported (text only) |
 
-Beyond `QE_MAX_QUEUE` waiting requests the front answers 503. An answer cut because the server stops or its
+The front holds `QE_MAX_QUEUE` requests, those that run included, and answers 503 to the next ones; the place of a request is free
+before the end of its answer is sent. An answer cut because the server stops or its
 engine ends is never returned as a finished one: 503 if nothing was sent, otherwise a last `error` event in
 the stream, without `finish_reason` or `[DONE]`. When the engine is frozen and the front has to end it (`QE_STALL_SECONDS`), the
 connections close without that event.
@@ -389,14 +397,17 @@ python3 tests/api_test.py http://127.0.0.1:8010                           # API 
 python3 tests/server_stop_test.py                                         # cut answers; needs no engine, no GPU
 python3 tests/server_words_test.py                                        # streamed reasoning; needs no engine, no GPU
 python3 tests/server_start_test.py                                        # shared instructions kept for the next agents; needs no engine, no GPU
+python3 tests/server_queue_test.py                                        # a client that goes on at once finds its place free; needs no engine, no GPU
+python3 tests/install_dirs_test.py                                        # install.sh never deletes this checkout; needs no engine, no GPU
 python3 tests/exactness_test.py run --url http://127.0.0.1:8010 --model qengine --out exactness.json   # 214 prompts, drafts and concurrency
 python3 tests/seeded_test.py --url http://127.0.0.1:8010 --model qengine --out seeded.json             # seeds under load
 ```
 
 `reference_test.py` sends the 24 prompts of `bench/prompts.py` greedily (400 tokens) and with fixed seeds
 (T=0.6, top_k 20, top_p 0.95, 300 tokens), one at a time and four at a time, and requires every token id
-to equal [`tests/references/`](tests/references) (recorded on 13 December 2026 and matched by every
-release; v0.2.0 also matched the 36 of the 48 it was compared with, with 32 and 64 requests at a time). It exits 0 only if all 96 generations match, and prints the aggregate rate of each pass.
+to equal the recorded ones. Up to v0.2.1 these are [`tests/references/`](tests/references) (recorded on 13 December 2026 and matched by every
+release; v0.2.0 also matched the 36 of the 48 it was compared with, with 32 and 64 requests at a time); `--pass-short 0` compares a v0.2.2 started with
+`QE_PASS_SHORT=0` with the same. 23 of the 24 prompts have 64 tokens or fewer, so v0.2.2 as installed has its own, `tests/references/pass_short/`. It exits 0 only if all 96 generations match, and prints the aggregate rate of each pass.
 
 ## Benchmarks
 
@@ -419,12 +430,12 @@ comparison are in [`results/2026-12-14-bench/scripts/`](results/2026-12-14-bench
 | `both ranks fall back to the NCCL exchange; whole-expert placement (QE_MOE_WHOLE) is off` in the logs | the direct RDMA exchange could not be set up or failed its start-up self-test on one node (device name, GID, `/dev/infiniband`, memlock limit): both ranks then use NCCL for the exchanges. The service works, slower, and whole-expert placement is off. Check `RDMA_DEV` (`ls /sys/class/infiniband`), the port state (`ibv_devinfo`), and that `QE_RDMA_GID` is not set to a wrong index |
 | `stop.sh`: "this start.sh did not start it: left alone" | the container was started by hand or by a version before v0.2.0: stop it with that version's `stop.sh`, or `docker stop NAME` |
 | After an upgrade, 4 places only, or the front of v0.1.4 | the old `qengine.conf` is in use: see "Upgrading from v0.1.x" |
-| `the setting of 0.2.0 is not possible here` in the logs | one of the 39 settings cannot work with another option of the site: it was given up, the others are taken |
+| `the setting of 0.2.2 is not possible here` in the logs | one of the 40 settings cannot work with another option of the site: it was given up, the others are taken |
 | `install.sh --build-both`: "the two builds differ" | expected with nvcc: run `install.sh` without `--build-both` (the head's binary is copied to the worker) |
 | A rank exits during serving with a peer timeout | the other rank died or the link dropped; the survivor exits within `QE_RDMA_TIMEOUT_MS` so that systemd restarts both |
 | The first requests after a start are very slow | `QE_WARMUP=0` was set (cold start, see limits): leave the warm-up on, or send a short request first |
 | HTTP 400 "not supported by Exacta, and not ignored silently" | the request uses a parameter from the unsupported list; omit it or send its neutral value |
-| HTTP 503 | more than `QE_MAX_QUEUE` requests are waiting, the model is still loading, or the server is stopping (`the server is stopping: ...`): send the request again |
+| HTTP 503 | `QE_MAX_QUEUE` requests already run or wait (`server busy`), the model is still loading, or the server is stopping (`the server is stopping: ...`): send the request again |
 | A stream ends with an `error` event of code 503, without `finish_reason` or `[DONE]` | the server stopped, or its engine ended, before the end of this answer: the text received is incomplete, send the request again |
 | `fetch.sh`: checksum FAIL | a file of the checkpoint is corrupt or incomplete: delete it and rerun (downloads resume) |
 | Logs | head: `docker logs exacta` (container `HEAD_CONTAINER`); worker: `WORKER_QE_DIR/log/worker.log` |
@@ -433,12 +444,12 @@ comparison are in [`results/2026-12-14-bench/scripts/`](results/2026-12-14-bench
 
 | Path | Content |
 |---|---|
-| `src/` | the engine: `engine.cu` (single translation unit: loading, tensor-parallel split, forward pass, CUDA graphs, modes `serve`, `score`, `dump`, `generate`, `bench`), the settings of v0.2.0 (`defaults.hpp`), kernels (`kernels.cuh`, `blocks.cuh`, `gemm_x12.cuh`, `fuse1.cuh`), sampling (`sampling.cuh`, `sparse14.cuh`, `depth14.cuh`), serving loop (`serve.cuh`), RDMA exchange (`rdma.cuh`, `whole.cuh`), start-up handshake and watchdog |
+| `src/` | the engine: `engine.cu` (single translation unit: loading, tensor-parallel split, forward pass, CUDA graphs, modes `serve`, `score`, `dump`, `generate`, `bench`), the settings of v0.2.2 (`defaults.hpp`), kernels (`kernels.cuh`, `blocks.cuh`, `gemm_x12.cuh`, `fuse1.cuh`), sampling (`sampling.cuh`, `sparse14.cuh`, `depth14.cuh`), serving loop (`serve.cuh`), RDMA exchange (`rdma.cuh`, `whole.cuh`), start-up handshake and watchdog |
 | `server/` | OpenAI-compatible HTTP front (`exacta_server.py`, starts rank 0 as a child process); `exacta_switch.py`, one address for several models (not packaged) |
 | `package/` | configuration template, `install.sh`, `fetch.sh`, `start.sh`, `stop.sh`, `status.sh`, `faststart.sh`, runtime image, systemd unit |
 | `tools/` | `verify_model.py` (checkpoint sha256 verification and x12 losslessness check), `mtp_hot_corpus.py` and `mtp_hot_list.py` (how `data/mtp_hot64.txt` was built) |
 | `data/` | `mtp_hot64.txt`: the draft head's hot vocabulary, one token id per line |
-| `tests/` | `reference_test.py` and its references, `api_test.py`, `server_stop_test.py`, `server_words_test.py` and `server_start_test.py` (cut answers, streamed reasoning, shared instructions; no GPU, no model, Linux), `exactness_test.py`, `seeded_test.py`, `sampler_test.py`, `test_sparse.cu` |
+| `tests/` | `reference_test.py` and its references, `api_test.py`, `server_stop_test.py`, `server_words_test.py`, `server_start_test.py` and `server_queue_test.py` (cut answers, streamed reasoning, shared instructions, limit of the queue; no GPU, no model, Linux), `install_dirs_test.py` (`install.sh` with false machines), `exactness_test.py`, `seeded_test.py`, `sampler_test.py`, `test_sparse.cu` |
 | `bench/` | speed benchmark, four-agent build, output captures, fidelity pipeline, distribution tests |
 | `results/` | the 14/12 benchmark (raw data, summaries, scripts) and the 13/12 fidelity measurement |
 | `baselines/vllm/` | how the vLLM baseline was launched (launcher, configuration template, patches) |

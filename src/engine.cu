@@ -1191,7 +1191,7 @@ static float* g_gemm_tmp = nullptr; static size_t g_gemm_tmp_n = 0;
 static bool g_gemm_f2b = !getenv("QE_GEMM_F2B") || atoi(getenv("QE_GEMM_F2B")) != 0;
 template <typename OutT> void x12_gemm_any(const PW& W, const bf16* x, int ldx, OutT* y, int ldy, int M, cudaStream_t s) {
     if (pass_wide()) {
-        x12::require(M == g_pass->rows && !x12::tail_plan, "common pass: rows of a dense launch");
+        x12::require(M == g_pass->rows && (!x12::tail_plan || (M <= 64 && x12::tail_plan == PASS_SHORT)), "common pass: rows of a dense launch");
         for (int j = 0; j < (int)g_pass->blocks.size(); ++j) {
             PassScope p(j);
             const size_t r = g_pass->blocks[j].row;
@@ -1504,7 +1504,7 @@ static void hc_mix_ref(const HCW& w, Scratch& s, int T, cudaStream_t st, bool no
         pmark("hc_mix", st);
         return;
     }
-    if (g_fuse_up && T <= (g_hc_w ? g_hc_fuse_rows : 8) && !(T > 8 && g_big_gemm) && w.up.K == HC_R) {
+    if (g_fuse_up && T <= (g_hc_w ? g_hc_fuse_rows : 8) && !((T > 8 || x12::tail_plan > 64) && g_big_gemm) && w.up.K == HC_R) {
         wrec(w.up.sm, (size_t)HH * HC_R); wrec(w.up.nb, (size_t)HH * HC_R / 2);
         if (g_hc_w) switch (T) {
 #define CASE(k) case k: pdl_launch((k_hc_up_mix_w<k>), H / 8, 256, 0, st, w.up, s.d, HC_DI, s.xn, s.u); break;
@@ -3121,7 +3121,7 @@ static void moe_rows(const LayerW& w, Scratch& s, int T, cudaStream_t st, int la
     KTP("moe_place"); if (whole && !fmoe) KTL();
     if (fmoe) {}
     else if (whole) k_place8<R><<<1,256,0,st>>>(s.eids,g_rank^(layer>0 ? layer%2:0),s.mgrp,T);
-    else if (!par && g_balance && g_world == 2 && T >= 2 && T <= 8) pdl_launch(k_balance_groups, 1, 128, 0, st, s.eids, s.wts, T);
+    else if (!par && !grouped && g_balance && g_world == 2 && T >= 2 && T <= 8) pdl_launch(k_balance_groups, 1, 128, 0, st, s.eids, s.wts, T);
     else if (!par && g_balance && g_world == 2 && !s.prompt && T > 8 && T <= g_balance_rows) pdl_launch(k_balance_groups16, 1, 256, 0, st, s.eids, s.wts, T);
     if (whole && g_moe_stats) pdl_launch(k_moe_hist, 1, 256, 0, st, (const int*)s.mgrp, T);
     const int KLn = par ? 8 : KL(), koff = par ? 0 : g_rank * KLn, I = IL();
@@ -4224,7 +4224,7 @@ static void run_layers(const Model& m, State& state, Scratch& s, int T, cudaStre
     if (!mtp_half::keep(s, T, st)) hc_gather(s.S, T, HH, st);  // MTP, prefix checks and hidden-state dumps
     KTLAYER(NL);
     if (s.prompt && s.no_out) return;  // intermediate prompt chunk: its logits are never read
-    mix(m.final_hc, normed);
+    mix(m.final_hc, normed); struct HeadRows { int plan = x12::tail_plan; HeadRows() { x12::tail_plan = 0; } ~HeadRows() { x12::tail_plan = plan; } } head_rows;  // the head reads one row, or eight at most: no plan
     pmark(nullptr, st); KTP("lm_head");
     if (T <= s.logit_rows && lazy_rows(T) && !s.prompt)  // logits: refine(), once the selection rule of each row is known
         pdl_launch(k_rownorm, T, 256, 0, st, s.u, s.xnorm);
@@ -5399,13 +5399,16 @@ int main(int argc, char** argv) {
 
     if (pour_fault && pour != 2) { fprintf(stderr, "QE_PASS_POUR_FAULT needs QE_PASS_POUR=2\n"); _exit(2); }
     if (!g_rank && g_join_fault && g_join_end != 2) { fprintf(stderr, "QE_JOIN_END_FAULT needs QE_JOIN_END=2\n"); _exit(2); } if (!g_rank) if (const char* why = series_refused(g_decide_end, g_series_max, g_series_step, g_join_end, g_series_live, g_series_split, g_common_pass, g_skip_mid, pf_late, pf_comm2)) if (defaults::given_up(0, "QE_SERIES_MAX", why)) g_decide_end = g_series_max = g_series_split = 0; else { fprintf(stderr, "rank 0 refused: %s %s\n", g_series_max ? "QE_SERIES_MAX" : "QE_DECIDE_END", why); fflush(stderr); _exit(2); }
-    if (g_pass_join_short || pour) if (const char* why = pour && g_ctrl < 0 ? "needs rank control" : short_refused(g_common_pass, g_skip_mid, pf_late, pf_comm2)) {
+    if (g_pass_shorts) if (const char* why = pass_short_refused(g_pass_shorts, g_common_pass)) if (defaults::given_up(g_rank, "QE_PASS_SHORT", why)) g_pass_shorts = 0;
+    if (g_pass_join_short || pour || g_pass_shorts) if (const char* why = pour && g_ctrl < 0 ? "needs rank control" : short_refused(g_common_pass, g_skip_mid, pf_late, pf_comm2)) {
+        if (g_pass_shorts && defaults::given_up(g_rank, "QE_PASS_SHORT", why)) g_pass_shorts = 0;
         if (pour && defaults::given_up(g_rank, "QE_PASS_POUR", why)) pour = 0;
         if (g_pass_join_short && defaults::given_up(g_rank, "QE_PASS_JOIN_SHORT", why)) g_pass_join_short = 0;
     }
     if (pour && g_ctrl < 0) { fprintf(stderr, "QE_PASS_POUR needs rank control\n"); _exit(2); }
-    if (g_pass_join_short || pour) if (const char* why = short_refused(g_common_pass, g_skip_mid, pf_late, pf_comm2)) {
-        fprintf(stderr, "rank %d refused: %s %s\n", g_rank, pour ? "QE_PASS_POUR" : "QE_PASS_JOIN_SHORT", why); fflush(stderr);
+    if (const char* why = pass_short_refused(g_pass_shorts, g_common_pass)) { fprintf(stderr, "rank %d refused: %s\n", g_rank, why); fflush(stderr); _exit(2); }
+    if (g_pass_join_short || pour || (g_pass_shorts && mode == "serve")) if (const char* why = short_refused(g_common_pass, g_skip_mid, pf_late, pf_comm2)) {
+        fprintf(stderr, "rank %d refused: %s %s\n", g_rank, pour ? "QE_PASS_POUR" : g_pass_shorts ? "QE_PASS_SHORT" : "QE_PASS_JOIN_SHORT", why); fflush(stderr);
         if (g_world > 1) _exit(2);  // NCCL is up: leaving main could wait for the peer
         return 2;
     }
@@ -5648,7 +5651,7 @@ int main(int argc, char** argv) {
     if (pf_ahead || ahead_q || ahead_v)
         fprintf(stderr, "rank %d QE_PF_ATT_AHEAD qk=%llu pv=%llu words=%llu\n", g_rank, ahead_q, ahead_v, ahead_words);
     const int verdict = std::max({g_served, v15_report() ? 3 : 0, gdn_defer_end(), hc_parts_end(), moe_plan_end(), wave_end(), tail_end(), x12::block_end(),
-        retile::stripes.end(), retile::tall.end(), retile::wide.end(), topk2::end(), ple::tiles.end(), ple::halves.end(), mtp_half::end(), pf_segs_end(), mtp_kv_end(), join_end_report(), series_report(), short_report(), rails_end(),
+        retile::stripes.end(), retile::tall.end(), retile::wide.end(), topk2::end(), ple::tiles.end(), ple::halves.end(), mtp_half::end(), pf_segs_end(), mtp_kv_end(), join_end_report(), series_report(), short_report(), pass_short_end(), rails_end(),
         check_end(g_rank, "PASS_POUR", pour == 2, pour_words, pour_checked == pour_cut ? "" : "split prompts", pour_fault, pour_applied),
         check_end(g_rank, "PF_ATT_AHEAD", pf_ahead == 2 || ahead_fault, ahead_words, "", ahead_fault, ahead_applied),
         check_end(g_rank, "PF_ATT_ROWS", pf_attn3 == 2 && pf_att_rows != 256, att_rows_words, "", att_rows_fault, att_rows_batches != 0),

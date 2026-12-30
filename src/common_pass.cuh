@@ -5,7 +5,7 @@
 // ---------------------------------------------------------------------------------------------
 #pragma once
 
-static int common_room(const Scratch& ps) { return std::min(PASS_ROWS, std::max(ps.T, g_pack_cap) - PASS_RESERVE); }
+static_assert(PASS_SEGMENTS <= BMAX, "a pass holds more sequences than a step"); static int common_room(const Scratch& ps) { return std::min(PASS_ROWS, std::max(ps.T, g_pack_cap) - PASS_RESERVE); }
 // Anything that is not the served prompt path keeps one pass per prompt. The reason is printed once.
 static const char* common_blocker(const Scratch& ps, int cap, int skip, int late, int comm2) {
     return !g_pack_cap || cap < 2 * PASS_BLOCK ? "PromptPack is off or its scratch is too small"
@@ -206,6 +206,7 @@ bool PromptPack::common_pass(const Model& m, State& state, Scratch& ps, const st
     batch.pack_cuts = t.cut.data();
     g_pass_seen.clear();
     g_pass = &t;
+    ShortPlan narrow(t.rows <= 64 ? PASS_SHORT : 0);  // whole short prompts only: the launches of the whole pass (experts) follow the plan too
     pass_trace::prompt(st, [&] { return pass_trace::common(t); },
         [&] { forward(m, state, batch, segs, st); });
     g_pass = nullptr;
@@ -258,9 +259,46 @@ bool PromptPack::common_pass(const Model& m, State& state, Scratch& ps, const st
     }
     auto& r = g_common_run;
     ++r.passes; r.members += n; r.blocks += t.blocks.size(); r.rows += t.rows;
+    if (t.shorts) {
+        auto& b = g_brief_run;
+        ++b.passes; b.rows = std::max(b.rows, t.short_rows); b.most = std::max(b.most, t.shorts);
+        for (const auto& a : who) b.grouped += short_plan(a.start, a.len) != 0;
+    }
     r.tails += t.entries.size() - t.full / PASS_BLOCK; r.shared += t.entries.size() - t.blocks.size();
     common_report();
     return true;
+}
+
+// QE_PASS_SHORT: the tokens of a short prompt at the front of a prompt of 65 to 128 tokens, read alone with the option off. Nothing of the option
+// runs: its rows, caches and logits are the reference of what the option must give. The draft layer is left out: it reads the next token.
+static void brief_natural(const Model& m, State& state, Scratch& s, const std::vector<int>& prompt, int member, const unsigned char* saved, const PassRanges& ranges, cudaStream_t st) {
+    const int L = (int)prompt.size(), most = g_pass_shorts;
+    std::vector<int> longer(prompt);
+    for (int i = 0, n = 65 + L * 7 % 64; (int)longer.size() < n; ++i) longer.push_back(prompt[size_t(i * 5 + 3) % L]);
+    int row = -1;
+    for (const auto& e : g_cc.t.entries) if (e.member == member) row = e.row;
+    int seen = 0;
+    g_hidden_tap = [&](int pos, int n, const bf16* h) {
+        if (pos || n < L) return;
+        xc_cmp(h, g_cc.S + size_t(row) * HH, size_t(L) * HH * 2, st); seen += L;
+    };
+    auto* pack = g_pack; const int skip = g_skip_mid; std::vector<int> d; SampleParams greedy{0.f, 0, 1.f, 0};
+    g_pack = nullptr; g_skip_mid = 0; g_pass_shorts = 0;
+    prefill_prompt(m, state, s, longer, 0, greedy, d, st, nullptr, [&](int) {  // before the draft layer uses the buffers: the logits of the last token of the short prompt
+        Scratch& ps = *g_pf;
+        gemv(m.lm_head, ps.u + size_t(L - 1) * H, H, ps.logits, VL(), VL(), H, 1, st);
+        xc_cmp(saved, ps.logits, (size_t)VL() * 4, st); ++seen;  // the first range is g_tlog
+    });
+    g_pack = pack; g_skip_mid = skip; g_pass_shorts = most; g_hidden_tap = nullptr;
+    if (seen != L + 1) pass_fatal("PASS_SHORT: nothing compared with the longer prompt");
+    const PromptBufs b = slot_bufs(state, state.cur);
+    size_t off = 0; int caches = 0;
+    for (const auto& r : ranges) {
+        for (int l = 0; l < NL; ++l) if (b.kv[l] && (r.first == b.kv[l] || r.first == b.kraw[l] || r.first == b.kc[l])) { xc_cmp(saved + off, r.first, r.second, st); ++caches; }
+        off += r.second;
+    }
+    if (!caches) pass_fatal("PASS_SHORT: no cache compared");
+    ++g_brief_run.natural;
 }
 
 // The admitted member against the same prompt computed alone from position 0 in the same slot, one chunk after the other,
@@ -303,7 +341,7 @@ static void common_check(const Model& m, State& state, Scratch& s, const Seq& q,
     CK(cudaMemsetAsync(g_xc_bad, 0, 8, st));
     // different words, host differences, live rows: summed over the ranks so that both stop
     static unsigned long long* counts = nullptr;
-    if (!counts) CK(cudaMalloc(&counts, 24));
+    if (!counts) CK(cudaMalloc(&counts, 32));
     // The rows the next admissions will read must still be those the pass wrote: compared before the replay and before the
     // copy is put back below, or this check would repair what it has to report. With QE_MTP_HALF the rows of a full block that this
     // machine reads are its own 512: the other machine compares the others, the counts are summed.
@@ -315,6 +353,8 @@ static void common_check(const Model& m, State& state, Scratch& s, const Seq& q,
         xc_cmp(g_pf->xn + live, g_cc.xn + at, n, st);
     }
     CK(cudaMemcpyAsync(counts + 2, g_xc_bad, 8, cudaMemcpyDeviceToDevice, st));
+    if (short_plan(0, L)) brief_natural(m, state, s, q.prompt, member, saved, ranges, st);
+    CK(cudaMemcpyAsync(counts + 3, g_xc_bad, 8, cudaMemcpyDeviceToDevice, st));  // live rows and those
     int compared = 0;
     auto* prior = g_pack->prior;
     g_hidden_tap = [&](int pos, int n, const bf16* h) {
@@ -342,17 +382,18 @@ static void common_check(const Model& m, State& state, Scratch& s, const Seq& q,
     off = 0;
     for (const auto& r : ranges) { xc_cmp(saved + off, r.first, r.second, st); off += r.second; }
     const int covered = part.end - part.origin;
-    unsigned long long bad[3] = {0, !before + 2ull * !valid(pf_can_save(Bx) && Bx > 0) + 4ull * (row != g_tlog_row) +
-                                    8ull * (x != q.x) + 16ull * (d != q.d) + 32ull * (compared != covered), 0};
+    unsigned long long bad[4] = {0, !before + 2ull * !valid(pf_can_save(Bx) && Bx > 0) + 4ull * (row != g_tlog_row) +
+                                    8ull * (x != q.x) + 16ull * (d != q.d) + 32ull * (compared != covered), 0, 0};
     const unsigned long long host = bad[1];
     CK(cudaMemcpyAsync(counts, g_xc_bad, 8, cudaMemcpyDeviceToDevice, st));
     CK(cudaMemcpyAsync(counts + 1, &host, 8, cudaMemcpyHostToDevice, st));
-    NC(ncclAllReduce(counts, counts, 3, ncclUint64, ncclSum, g_comm, st));
-    CK(cudaMemcpyAsync(bad, counts, 24, cudaMemcpyDeviceToHost, st));
+    NC(ncclAllReduce(counts, counts, 4, ncclUint64, ncclSum, g_comm, st));
+    CK(cudaMemcpyAsync(bad, counts, 32, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     CK(cudaFree(saved));
     g_xs_valid = g_xs_valid && staged;  // as without the replay
     if (bad[0] || bad[1]) {
+        if (short_plan(0, L)) fprintf(stderr, "rank %d PASS_SHORT L=%d: %llu words differ from the same tokens at the front of a longer prompt\n", g_rank, L, bad[3] - bad[2]);
         fprintf(stderr, "rank %d COMMON_CHECK FAILED slot=%d L=%d from=%d end=%d words=%llu live=%llu host=%llu (here %llu) token=%d/%d\n",
                 g_rank, slot, L, part.start, part.end, bad[0], bad[2], bad[1], host, q.x, x);
         fflush(stderr); _exit(pour == 2 ? 3 : 1);
@@ -367,6 +408,6 @@ static void common_check(const Model& m, State& state, Scratch& s, const Seq& q,
     const size_t used = size_t(g_cc.t.rows) * HH * 2;
     CK(cudaMemcpyAsync(g_pf->S + size_t(PASS_RESERVE) * HH, g_cc.S, used, cudaMemcpyDeviceToDevice, st)); blocks.hide_as(g_pf->S + size_t(PASS_RESERVE) * HH, g_cc.t.rows, st);
     CK(cudaMemcpyAsync(g_pf->xn + size_t(PASS_RESERVE) * HH, g_cc.xn, used, cudaMemcpyDeviceToDevice, st));
-    ++g_common_run.checked;
+    ++g_common_run.checked; g_brief_run.compared += short_plan(0, L) != 0;
     if (mtp_half::trial.mode && live_all) fprintf(stderr, "rank %d COMMON_CHECK rows still to be read: %zu compared here, %zu on both machines together\n", g_rank, live_here, live_all); fprintf(stderr, "rank %d COMMON_CHECK ok slot=%d L=%d from=%d rows=%d words compared=%zu\n", g_rank, slot, L, part.origin, compared, bytes / 2 + size_t(compared) * HH);
 }

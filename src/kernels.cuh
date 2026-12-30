@@ -477,7 +477,7 @@ inline int g_rowblock_r = getenv("QE_ROWBLOCK_R") ? atoi(getenv("QE_ROWBLOCK_R")
 
 // N and K are taken from the packed matrix; the arguments are kept for call-site symmetry and checked.
 // More than 8 tokens (prompt chunks): tensor-core GEMM over the packed weights (gemm_x12.cuh, engine.cu).
-inline bool g_big_gemm = false;
+inline bool g_big_gemm = false; namespace x12 { static thread_local int tail_plan = 0; }  // tail_plan: gemm_x12.cuh
 inline int g_gemv_mc = getenv("QE_GEMV_MC") ? atoi(getenv("QE_GEMV_MC")) : 2;  // decode GEMV steps of >= 64 rows: 2 = two 32-row chunks (4 of 16 for N <= 512) in one launch, weights read once
 inline int g_gemv_chunk = getenv("QE_GEMV_CHUNK") ? atoi(getenv("QE_GEMV_CHUNK")) : 32;  // decode GEMV above 16 rows: chunks of 64, 32 or 16 rows  // set while a prompt chunk runs (decode steps keep the GEMV kernels)
 // While a step is captured as graph segments: weight ranges read by the segment being captured (the
@@ -993,7 +993,7 @@ template <typename OutT>
 inline void gemv(const PW& W, const bf16* x, int ldx, OutT* y, int ldy, int N, int K, int M, cudaStream_t s) {
     if (N != W.rows || K != W.K) { fprintf(stderr, "gemv: shape %dx%d vs packed %dx%d\n", N, K, W.rows, W.K); exit(1); }
     wrec(W.sm, (size_t)N * K); wrec(W.nb, (size_t)N * K / 2);
-    if (M > 8 && g_big_gemm) { x12_gemm_any(W, x, ldx, y, ldy, M, s); return; }
+    if ((M > 8 || x12::tail_plan > 64) && g_big_gemm) { x12_gemm_any(W, x, ldx, y, ldy, M, s); return; }
     // Only the warp-reduced family. Keep the 256-thread row-block tree separate.
     const bool simt = g_simt && M >= 64 && M <= 256 && N > 512 &&
         (K == 2048 || (N == 2048 && (K == 256 || K == 512 || K == 4096))) &&

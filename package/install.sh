@@ -27,6 +27,12 @@ for arg in "$@"; do
   esac
 done
 qe_load_config
+# The build empties QE_DIR/src on both nodes before it copies the sources there: that folder may not be this checkout, by whatever path it is named.
+for d in . src src/v15 data; do
+  if [ "$QE_DIR/$d" -ef "$ENGINE_DIR/$d" ] || [ "$QE_DIR/src" -ef "$ENGINE_DIR" ]; then
+    echo "error: $QE_CONF: QE_DIR=$QE_DIR leads into this checkout ($ENGINE_DIR), whose sources the installation would delete. Nothing was changed: give QE_DIR a folder of its own" >&2; exit 2
+  fi
+done
 if [ "$MODE" != check ] && [ "$FETCH" = 1 ]; then
   "$PKG_DIR/fetch.sh" || { echo "fetch.sh failed: fix the FAIL line above, then run install.sh again." >&2; exit 1; }
   echo
@@ -131,6 +137,15 @@ if [ "$MODE" = check ]; then echo; echo "All checks passed."; exit 0; fi
 # ---- NCCL -------------------------------------------------------------------------------------------
 echo "== NCCL"
 mkdir -p "$QE_DIR/nccl" "$QE_DIR/src" "$QE_DIR/log" || die "cannot create $QE_DIR"
+# One folder for both machines (NFS) cannot work: the worker's copies would be written over their own originals.
+mark=".exacta-shared-$$-$RANDOM"
+touch "$QE_DIR/$mark" || die "cannot write in $QE_DIR"
+W "test -e '$WORKER_QE_DIR/$mark'"; seen=$?; rm -f "$QE_DIR/$mark"
+case "$seen" in
+  0) echo "error: $QE_CONF: on the worker, WORKER_QE_DIR=$WORKER_QE_DIR is the same storage as QE_DIR=$QE_DIR on the head. Nothing was installed: give each machine a folder of its own" >&2; exit 2 ;;
+  1) ;;
+  *) die "cannot reach $WORKER_SSH" ;;
+esac
 tmp=$(mktemp -d) || die "mktemp failed"
 trap 'rm -rf "$tmp"; [ -z "${cid:-}" ] || docker rm "$cid" >/dev/null 2>&1' EXIT
 if [ -n "$NCCL_IMAGE" ]; then
