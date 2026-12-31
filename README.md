@@ -7,7 +7,10 @@ DGX Spark (GB10)** joined by their ConnectX-7 port. Written from scratch in C++/
 in the serving path), it splits every layer across the two machines (tensor parallelism 2 over RoCE
 RDMA), and serves an OpenAI-compatible HTTP API.
 
-- **Strict BF16.** The checkpoint's BF16 weights are used as they are, with no quantisation. While loading,
+- **Strict BF16.** Every word is chosen with the checkpoint's BF16 weights, used as they are, with no quantisation.
+  Low-precision copies of the LM head (4 bits for the drafts) are kept beside them as helpers. They decide no word: one
+  proposes drafts, which the BF16 model verifies; the others set aside the tokens that an error bound proves unable to be
+  chosen, and the BF16 head computes those that are left. While loading,
   they are repacked into a lossless 12-bit form ("x12": sign and mantissa in one byte, a 4-bit exponent
   code, the rare weights outside the exponent window kept verbatim), which cuts the memory traffic of a
   decode step by a quarter while the GPU computes with exactly the checkpoint's values.
@@ -35,7 +38,7 @@ by a third party. Every figure below carries its conditions.
 **As the package installs it, Exacta gives more tokens per second than vLLM with 1, 8 and 32 conversations, and fewer with 64. Set to 64 places,
 Exacta and vLLM are level with 64 conversations. The first word comes later than with vLLM in every test of it below.** Three rounds in turn on 28 December, same texts, vLLM with 64 places in both settings; the marked rows also use two later sessions of vLLM:
 
-- *FP8 caches*: with an NVFP4 copy of the head for its drafts. It holds its caches in fewer bits than Exacta, which has nothing below BF16. In the three rounds it
+- *FP8 caches*: with an NVFP4 copy of the head for its drafts. It holds its caches in fewer bits than Exacta, whose caches are not quantised. (Exacta also drafts with a low-precision copy of the head, in 4 bits.) In the three rounds it
   was faster than the other setting, or level, on every line that has both, except 32 conversations with long answers (0.5 % less).
 - *Equal precision*: the same, with BF16 caches. The drafts of vLLM use an NVFP4 copy of the head; it only proposes: by construction the BF16 head
   checks every token (not measured here).
